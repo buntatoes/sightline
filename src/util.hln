@@ -1,0 +1,510 @@
+# Path, statx, hash, line-index, glob matching, and snippet utilities.
+
+import "std/binary" as binary
+import "std/env" as env
+import "std/ffi" as ffi
+import "std/fs" as fs
+import "std/hash/sha256" as sha256
+import "std/io" as io
+import "std/path" as path
+import "std/str" as str
+
+struct FileStat
+  ok: Bool
+  mtime_ns: I64
+  size_bytes: I64
+end
+
+g_statx_checked: Bool = false
+g_statx_ptr: Ptr[Void]? = nil
+
+def get_statx_fn() -> Ptr[Void]?
+  if g_statx_checked
+    return g_statx_ptr
+  end
+  g_statx_checked = true
+  if Target.os != "linux"
+    return nil
+  end
+  lib_opt = ffi.open_self()
+  if lib_opt != nil
+    g_statx_ptr = lib_opt.sym("statx")
+  end
+  g_statx_ptr
+end
+
+def stat_file(file_path: String) -> FileStat
+  if Target.os == "linux"
+    sfn = get_statx_fn()
+    if sfn != nil
+      buf = StaticArray[U8, 256].zero()
+      f = bitcast[@[nogc] Fn(I32, Ptr[U8], I32, U32, Ptr[U8]) -> I32](sfn)
+      # AT_FDCWD = -100, mask = STATX_MTIME (0x40) | STATX_SIZE (0x200) = 0x240
+      rc = f(-100, file_path.cstr, 0, 0x240, buf.as_slice.ptr)
+      if rc == 0
+        sl = buf.as_slice
+        sz = binary.get_u64_le(sl, 40).to_i64
+        sec = bitcast[I64](binary.get_u64_le(sl, 112))
+        nsec = binary.get_u32_le(sl, 120).to_i64
+        return FileStat { ok: true, mtime_ns: sec * 1000000000 + nsec, size_bytes: sz }
+      end
+      return FileStat { ok: false, mtime_ns: 0, size_bytes: 0 }
+    end
+  end
+  sz_opt = fs.file_size(file_path)
+  if sz_opt == nil
+    return FileStat { ok: false, mtime_ns: 0, size_bytes: 0 }
+  end
+  FileStat { ok: true, mtime_ns: 0, size_bytes: sz_opt }
+end
+
+def sha256_str(s: String) -> String
+  sha256.sum_str_hex(s)
+end
+
+@[nogc]
+def is_likely_binary_str(s: String) -> Bool
+  lim = s.len
+  if lim > 4096
+    lim = 4096
+  end
+  i: Usize = 0
+  while i < lim
+    if s[i] == 0
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def norm_slashes(p: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < p.len
+    b = p[i]
+    if b == '\\'
+      out.push('/')
+    else
+      out.push(b)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def clean_lex_path(raw: String) -> String
+  s = norm_slashes(raw)
+  if s.len == 0
+    return "."
+  end
+  is_abs = s[0] == '/'
+  parts = str.split(s, '/')
+  stack = Array[String].new()
+  i: Usize = 0
+  while i < parts.len
+    seg = parts[i]
+    if seg.len == 0 or seg == "."
+      i += 1
+      next
+    end
+    if seg == ".."
+      if stack.len > 0 and stack[stack.len - 1] != ".."
+        _ = stack.pop()
+      elsif !is_abs
+        stack.push("..")
+      end
+    else
+      stack.push(seg)
+    end
+    i += 1
+  end
+  if is_abs
+    if stack.len == 0
+      return "/"
+    end
+    return "/" + str.join(stack, "/")
+  end
+  if stack.len == 0
+    return "."
+  end
+  str.join(stack, "/")
+end
+
+def resolve_abs_path(p: String) -> String
+  s = norm_slashes(p)
+  if s.len == 0
+    s = "."
+  end
+  rp = fs.realpath(s)
+  match rp
+  when .ok(r)
+    return clean_lex_path(r)
+  when .err(_)
+  end
+  if path.is_abs_path(s)
+    return clean_lex_path(s)
+  end
+  clean_lex_path(path.join(env.cwd(), s))
+end
+
+def make_rel_path(base_dir: String, target_path: String) -> String
+  b = resolve_abs_path(base_dir)
+  t = resolve_abs_path(target_path)
+  if b == t
+    return "."
+  end
+  bp = str.split(b, '/')
+  tp = str.split(t, '/')
+  b_segs = Array[String].new()
+  t_segs = Array[String].new()
+  bi: Usize = 0
+  while bi < bp.len
+    if bp[bi].len > 0
+      b_segs.push(bp[bi])
+    end
+    bi += 1
+  end
+  ti: Usize = 0
+  while ti < tp.len
+    if tp[ti].len > 0
+      t_segs.push(tp[ti])
+    end
+    ti += 1
+  end
+  common: Usize = 0
+  while common < b_segs.len and common < t_segs.len and b_segs[common] == t_segs[common]
+    common += 1
+  end
+  out = Array[String].new()
+  k = common
+  while k < b_segs.len
+    out.push("..")
+    k += 1
+  end
+  m = common
+  while m < t_segs.len
+    out.push(t_segs[m])
+    m += 1
+  end
+  if out.len == 0
+    return "."
+  end
+  str.join(out, "/")
+end
+
+def abs_from_base(base_dir: String, maybe_rel: String) -> String
+  s = norm_slashes(maybe_rel)
+  if s.len == 0
+    return resolve_abs_path(base_dir)
+  end
+  if path.is_abs_path(s)
+    return clean_lex_path(s)
+  end
+  clean_lex_path(path.join(resolve_abs_path(base_dir), s))
+end
+
+def basename_str(p: String) -> String
+  clean = clean_lex_path(p)
+  path.basename(clean)
+end
+
+def strip_ext(name: String) -> String
+  path.stem(name)
+end
+
+@[nogc]
+def is_ident_start(b: U8) -> Bool
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_'
+end
+
+@[nogc]
+def is_ident_cont(b: U8) -> Bool
+  is_ident_start(b) or (b >= '0' and b <= '9')
+end
+
+@[nogc]
+def is_upper_ident(s: String) -> Bool
+  s.len > 0 and s[0] >= 'A' and s[0] <= 'Z'
+end
+
+def glob_match_at(pat: String, pi: Usize, text: String, ti: Usize) -> Bool
+  p = pi
+  t = ti
+  while p < pat.len
+    if p + 1 < pat.len and pat[p] == '*' and pat[p + 1] == '*'
+      np = p + 2
+      if np < pat.len and pat[np] == '/'
+        np += 1
+      end
+      k = t
+      while k <= text.len
+        if glob_match_at(pat, np, text, k)
+          return true
+        end
+        k += 1
+      end
+      return false
+    elsif pat[p] == '*'
+      np = p + 1
+      k = t
+      while k <= text.len
+        if glob_match_at(pat, np, text, k)
+          return true
+        end
+        if k < text.len and text[k] == '/'
+          break
+        end
+        k += 1
+      end
+      return false
+    elsif pat[p] == '?'
+      if t >= text.len or text[t] == '/'
+        return false
+      end
+      p += 1
+      t += 1
+    else
+      if t >= text.len or pat[p] != text[t]
+        return false
+      end
+      p += 1
+      t += 1
+    end
+  end
+  t == text.len
+end
+
+def glob_match(pat: String, text: String) -> Bool
+  np = norm_slashes(pat)
+  nt = norm_slashes(text)
+  glob_match_at(np, 0, nt, 0)
+end
+
+def compute_line_offsets(src: String) -> Array[Usize]
+  offs = Array[Usize].new()
+  offs.push(0)
+  i: Usize = 0
+  while i < src.len
+    if src[i] == '\n'
+      offs.push(i + 1)
+    end
+    i += 1
+  end
+  offs
+end
+
+def offset_to_line(offs: Array[Usize], byte_off: Usize) -> I32
+  if offs.len == 0
+    return 1
+  end
+  lo: Usize = 0
+  hi: Usize = offs.len
+  while lo + 1 < hi
+    mid = lo + (hi - lo) / 2
+    if offs[mid] <= byte_off
+      lo = mid
+    else
+      hi = mid
+    end
+  end
+  (lo + 1).to_i32
+end
+
+def line_text_at(src: String, offs: Array[Usize], line_num: I32) -> String
+  if line_num <= 0
+    return ""
+  end
+  idx = (line_num - 1).to_usize
+  if idx >= offs.len
+    return ""
+  end
+  start = offs[idx]
+  stop = src.len
+  if idx + 1 < offs.len
+    stop = offs[idx + 1]
+    if stop > start and src[stop - 1] == '\n'
+      stop -= 1
+    end
+    if stop > start and src[stop - 1] == '\r'
+      stop -= 1
+    end
+  else
+    if stop > start and src[stop - 1] == '\n'
+      stop -= 1
+    end
+    if stop > start and src[stop - 1] == '\r'
+      stop -= 1
+    end
+  end
+  if stop < start
+    return ""
+  end
+  src.slice(start, stop).to_string
+end
+
+def extract_snippet(src: String, offs: Array[Usize], line_start: I32, line_end: I32, max_lines: I32 = 32) -> String
+  if line_start <= 0 or offs.len == 0
+    return ""
+  end
+  total_lines = offs.len.to_i32
+  ls = line_start
+  if ls > total_lines
+    ls = total_lines
+  end
+  le = line_end
+  if le < ls
+    le = ls
+  end
+  if le > total_lines
+    le = total_lines
+  end
+  truncated = false
+  shown_end = le
+  if shown_end - ls + 1 > max_lines
+    shown_end = ls + max_lines - 1
+    truncated = true
+  end
+  bb = io.ByteBuf.new()
+  cur = ls
+  while cur <= shown_end
+    txt = line_text_at(src, offs, cur)
+    bb.write_str("  #{cur} | #{txt}\n")
+    cur += 1
+  end
+  if truncated
+    rem = le - shown_end
+    bb.write_str("  ... (#{rem} more line(s))\n")
+  end
+  bb.to_string()
+end
+
+priv def cmp_str_bytes(a: String, b: String) -> I32
+  min_len = a.len
+  if b.len < min_len
+    min_len = b.len
+  end
+  i: Usize = 0
+  while i < min_len
+    if a[i] < b[i]
+      return -1
+    elsif a[i] > b[i]
+      return 1
+    end
+    i += 1
+  end
+  if a.len < b.len
+    return -1
+  elsif a.len > b.len
+    return 1
+  end
+  0
+end
+
+def sort_strings_asc(arr: Array[String]) -> Void
+  i: Usize = 1
+  while i < arr.len
+    cur = arr[i]
+    j = i
+    while j > 0 and cmp_str_bytes(cur, arr[j - 1]) < 0
+      arr[j] = arr[j - 1]
+      j -= 1
+    end
+    arr[j] = cur
+    i += 1
+  end
+end
+
+def sanitize_filename_slug(raw: String) -> String
+  bb = io.ByteBuf.new()
+  last_us = false
+  i: Usize = 0
+  while i < raw.len and bb.len() < 64
+    c = raw[i]
+    ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_'
+    if ok
+      bb.write_byte(c)
+      last_us = false
+    elsif !last_us and bb.len() > 0
+      bb.write_byte('_')
+      last_us = true
+    end
+    i += 1
+  end
+  s = bb.to_string()
+  while s.len > 0 and s[s.len - 1] == '_'
+    s = s.slice(0, s.len - 1).to_string
+  end
+  if s.len == 0
+    return "graph"
+  end
+  s
+end
+
+priv def expand_home_prefix(val: String, home: String) -> String
+  if str.starts_with(val, "$HOME/") and home.len > 0
+    return norm_slashes(path.join(home, val.slice(6, val.len).to_string))
+  elsif val == "$HOME" and home.len > 0
+    return norm_slashes(home)
+  elsif str.starts_with(val, "~/") and home.len > 0
+    return norm_slashes(path.join(home, val.slice(2, val.len).to_string))
+  end
+  norm_slashes(val)
+end
+
+def default_pictures_dir() -> String
+  home = env.get("HOME") ?? (env.get("USERPROFILE") ?? ".")
+  xp = env.get("XDG_PICTURES_DIR")
+  if xp != nil and xp.len > 0
+    return expand_home_prefix(str.trim(xp), home)
+  end
+
+  cfg_home = env.get("XDG_CONFIG_HOME") ?? ""
+  if cfg_home.len == 0 and home.len > 0
+    cfg_home = path.join(home, ".config")
+  end
+  if cfg_home.len > 0
+    ud_path = path.join(cfg_home, "user-dirs.dirs")
+    ud_opt = fs.read_file(ud_path)
+    if ud_opt != nil
+      lines = str.split(ud_opt, '\n')
+      li: Usize = 0
+      while li < lines.len
+        ln = str.trim(lines[li])
+        if str.starts_with(ln, "XDG_PICTURES_DIR=")
+          v = str.trim(ln.slice(17, ln.len).to_string)
+          if v.len >= 2 and ((v[0] == '"' and v[v.len - 1] == '"') or (v[0] == 39 and v[v.len - 1] == 39))
+            v = v.slice(1, v.len - 1).to_string
+          end
+          if v.len > 0
+            return expand_home_prefix(v, home)
+          end
+        end
+        li += 1
+      end
+    end
+  end
+
+  norm_slashes(path.join(home, "Pictures"))
+end
+
+def default_pictures_sightline_dir() -> String
+  norm_slashes(path.join(default_pictures_dir(), "sightline"))
+end
+
+def resolve_graph_output_path(out_opt: String, target_slug: String, ext: String) -> String
+  out_dir = default_pictures_sightline_dir()
+  if out_opt.len > 0
+    bname = basename_str(norm_slashes(out_opt))
+    clean_b = str.trim(bname)
+    if clean_b.len > 0 and clean_b != "." and clean_b != ".."
+      suffix = ".#{ext}"
+      if str.ends_with(str.to_lower(clean_b), suffix)
+        return norm_slashes(path.join(out_dir, clean_b))
+      end
+      stem = strip_ext(clean_b)
+      return norm_slashes(path.join(out_dir, "#{sanitize_filename_slug(stem)}.#{ext}"))
+    end
+  end
+  norm_slashes(path.join(out_dir, "#{sanitize_filename_slug(target_slug)}.#{ext}"))
+end

@@ -1,0 +1,540 @@
+# Built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for sightline.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/result"
+import "std/str" as str
+import "db"
+import "graph_render"
+import "query"
+import "types"
+
+class McpStdioTransport
+  in_file: fs.File
+  out_file: fs.File
+  buf: Array[U8]
+  pos: Usize
+  use_content_length: Bool
+
+  def initialize()
+    @in_file = fs.stdin_file()
+    @out_file = fs.stdout_file()
+    @buf = Array[U8].new()
+    @pos = 0
+    @use_content_length = false
+  end
+
+  priv def fill() -> Bool
+    @buf = Array[U8].new()
+    @pos = 0
+    chunk = Heap.alloc_slice[U8](4096)
+    defer Heap.free_slice(chunk)
+    rn = @in_file.read(chunk)
+    n = match rn
+    when .ok(v)
+      v
+    when .err(_)
+      return false
+    end
+    if n == 0
+      return false
+    end
+    i: Usize = 0
+    while i < n
+      @buf.push(chunk[i])
+      i += 1
+    end
+    true
+  end
+
+  priv def read_byte() -> I32
+    if @pos >= @buf.len
+      if !self.fill()
+        return -1
+      end
+    end
+    b = @buf[@pos].to_i32
+    @pos += 1
+    b
+  end
+
+  priv def read_line() -> String?
+    bytes = Array[U8].new()
+    while true
+      ch = self.read_byte()
+      if ch < 0
+        if bytes.len == 0
+          return nil
+        end
+        break
+      end
+      if ch == 10
+        if bytes.len > 0 and bytes[bytes.len - 1] == 13
+          _ = bytes.pop()
+        end
+        break
+      end
+      bytes.push(ch.to_u8)
+    end
+    bytes.as_slice.to_string
+  end
+
+  priv def read_exact(len: Usize) -> String?
+    if len == 0
+      return ""
+    end
+    out = Array[U8].new()
+    while out.len < len
+      if @pos < @buf.len
+        avail = @buf.len - @pos
+        need = len - out.len
+        take = avail
+        if need < take
+          take = need
+        end
+        i: Usize = 0
+        while i < take
+          out.push(@buf[@pos + i])
+          i += 1
+        end
+        @pos += take
+      else
+        if !self.fill()
+          return nil
+        end
+      end
+    end
+    out.as_slice.to_string
+  end
+
+  def read_message() -> String?
+    while true
+      line = self.read_line()
+      if line == nil
+        return nil
+      end
+      trimmed = str.trim(line)
+      if trimmed.len == 0
+        next
+      end
+      low = str.to_lower(trimmed)
+      if str.starts_with(low, "content-length:") or str.starts_with(low, "content-type:")
+        @use_content_length = true
+        clen: I64 = -1
+        cur = trimmed
+        while true
+          cur_low = str.to_lower(cur)
+          if str.starts_with(cur_low, "content-length:")
+            val_s = str.trim(cur.slice(15, cur.len).to_string)
+            parsed = str.parse_i64(val_s)
+            if parsed == nil or parsed < 0 or parsed > 67108864
+              return nil
+            end
+            clen = parsed
+          end
+          hline = self.read_line()
+          if hline == nil
+            return nil
+          end
+          if hline.len == 0
+            break
+          end
+          cur = str.trim(hline)
+        end
+        if clen < 0
+          return nil
+        end
+        return self.read_exact(clen.to_usize)
+      end
+      @use_content_length = false
+      return trimmed
+    end
+    nil
+  end
+
+  def send_json(payload: json.JsonValue) -> Void
+    body = json.stringify(payload)
+    if @use_content_length
+      hdr = "Content-Length: #{body.len}\r\n\r\n"
+      _ = @out_file.write_str(hdr)
+      _ = @out_file.write_str(body)
+    else
+      _ = @out_file.write_str(body + "\n")
+    end
+  end
+end
+
+priv def mcp_prop_str(desc: String) -> json.JsonValue
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("type", json.j_str("string")))
+  fs.push(json.JsonField.new("description", json.j_str(desc)))
+  json.j_obj(fs)
+end
+
+priv def mcp_prop_int(desc: String) -> json.JsonValue
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("type", json.j_str("integer")))
+  fs.push(json.JsonField.new("description", json.j_str(desc)))
+  json.j_obj(fs)
+end
+
+priv def mcp_prop_bool(desc: String) -> json.JsonValue
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("type", json.j_str("boolean")))
+  fs.push(json.JsonField.new("description", json.j_str(desc)))
+  json.j_obj(fs)
+end
+
+priv def make_tool_def(name: String, desc: String, props: Array[json.JsonField], req_names: Array[String]) -> json.JsonValue
+  req_arr = Array[json.JsonValue].new()
+  i: Usize = 0
+  while i < req_names.len
+    req_arr.push(json.j_str(req_names[i]))
+    i += 1
+  end
+  sch = Array[json.JsonField].new()
+  sch.push(json.JsonField.new("type", json.j_str("object")))
+  sch.push(json.JsonField.new("properties", json.j_obj(props)))
+  sch.push(json.JsonField.new("required", json.j_arr(req_arr)))
+  tf = Array[json.JsonField].new()
+  tf.push(json.JsonField.new("name", json.j_str(name)))
+  tf.push(json.JsonField.new("description", json.j_str(desc)))
+  tf.push(json.JsonField.new("inputSchema", json.j_obj(sch)))
+  json.j_obj(tf)
+end
+
+def build_tools_list() -> json.JsonValue
+  tools = Array[json.JsonValue].new()
+
+  # 1. sightline_explore
+  p_exp = Array[json.JsonField].new()
+  p_exp.push(json.JsonField.new("query", mcp_prop_str("Symbol name or search query")))
+  p_exp.push(json.JsonField.new("hops", mcp_prop_int("Blast-radius BFS depth (default: 2)")))
+  p_exp.push(json.JsonField.new("repo", mcp_prop_str("Optional repository name filter")))
+  p_exp.push(json.JsonField.new("snippets", mcp_prop_bool("Include line-numbered source snippets (default: true)")))
+  p_exp.push(json.JsonField.new("limit", mcp_prop_int("Maximum match candidates (default: 8)")))
+  p_exp.push(json.JsonField.new("db", mcp_prop_str("Optional graph database path")))
+  req_q: Array[String] = ["query"]
+  tools.push(make_tool_def(
+    "sightline_explore",
+    "Explore a symbol with FTS5 ranked matches, line-numbered code snippets, direct callers, direct callees, and 1..N-hop blast radius.",
+    p_exp,
+    req_q
+  ))
+
+  # 2. sightline_search
+  p_src = Array[json.JsonField].new()
+  p_src.push(json.JsonField.new("query", mcp_prop_str("FTS5 search query")))
+  p_src.push(json.JsonField.new("repo", mcp_prop_str("Optional repository name filter")))
+  p_src.push(json.JsonField.new("kind", mcp_prop_str("Optional symbol kind filter (fn, method, struct, class, enum, file, ...)")))
+  p_src.push(json.JsonField.new("limit", mcp_prop_int("Maximum results (default: 15)")))
+  p_src.push(json.JsonField.new("db", mcp_prop_str("Optional graph database path")))
+  tools.push(make_tool_def(
+    "sightline_search",
+    "Search indexed code symbols across repositories using SQLite FTS5 BM25 ranking.",
+    p_src,
+    req_q
+  ))
+
+  # 3. sightline_callers
+  p_cal = Array[json.JsonField].new()
+  p_cal.push(json.JsonField.new("symbol", mcp_prop_str("Target symbol name or qualified name")))
+  p_cal.push(json.JsonField.new("repo", mcp_prop_str("Optional repository name filter")))
+  p_cal.push(json.JsonField.new("limit", mcp_prop_int("Maximum callers (default: 50)")))
+  p_cal.push(json.JsonField.new("db", mcp_prop_str("Optional graph database path")))
+  req_s: Array[String] = ["symbol"]
+  tools.push(make_tool_def(
+    "sightline_callers",
+    "List direct callers, referencers, and importers of a symbol.",
+    p_cal,
+    req_s
+  ))
+
+  # 4. sightline_impact
+  p_imp = Array[json.JsonField].new()
+  p_imp.push(json.JsonField.new("target", mcp_prop_str("Symbol name or relative file path")))
+  p_imp.push(json.JsonField.new("hops", mcp_prop_int("Transitive BFS hop depth (default: 4)")))
+  p_imp.push(json.JsonField.new("repo", mcp_prop_str("Optional repository name filter")))
+  p_imp.push(json.JsonField.new("db", mcp_prop_str("Optional graph database path")))
+  req_t: Array[String] = ["target"]
+  tools.push(make_tool_def(
+    "sightline_impact",
+    "Compute transitive reverse-caller and importer blast radius grouped by repository and file.",
+    p_imp,
+    req_t
+  ))
+
+  # 5. sightline_repos
+  p_rep = Array[json.JsonField].new()
+  p_rep.push(json.JsonField.new("db", mcp_prop_str("Optional graph database path")))
+  req_e = Array[String].new()
+  tools.push(make_tool_def(
+    "sightline_repos",
+    "List indexed repositories and node/edge counts in the sightline graph database.",
+    p_rep,
+    req_e
+  ))
+
+  # 6. sightline_graph
+  p_gr = Array[json.JsonField].new()
+  p_gr.push(json.JsonField.new("target", mcp_prop_str("Symbol, file, or empty string for module overview graph")))
+  p_gr.push(json.JsonField.new("format", mcp_prop_str("Output format: png (default), svg, html, dot, or mermaid")))
+  p_gr.push(json.JsonField.new("hops", mcp_prop_int("Upstream hop depth (default: 2)")))
+  p_gr.push(json.JsonField.new("repo", mcp_prop_str("Optional repository name filter")))
+  p_gr.push(json.JsonField.new("limit", mcp_prop_int("Maximum nodes (default: 32)")))
+  p_gr.push(json.JsonField.new("out", mcp_prop_str("Optional output filename inside Pictures/sightline/")))
+  p_gr.push(json.JsonField.new("db", mcp_prop_str("Optional graph database path")))
+  tools.push(make_tool_def(
+    "sightline_graph",
+    "Render a visual code graph (PNG, SVG, interactive HTML, DOT, or Mermaid) into Pictures/sightline/.",
+    p_gr,
+    req_e
+  ))
+
+  json.j_arr(tools)
+end
+
+priv def mcp_tool_ok(text_payload: String) -> json.JsonValue
+  item = Array[json.JsonField].new()
+  item.push(json.JsonField.new("type", json.j_str("text")))
+  item.push(json.JsonField.new("text", json.j_str(text_payload)))
+  carr = Array[json.JsonValue].new()
+  carr.push(json.j_obj(item))
+  res = Array[json.JsonField].new()
+  res.push(json.JsonField.new("content", json.j_arr(carr)))
+  res.push(json.JsonField.new("isError", json.j_bool(false)))
+  json.j_obj(res)
+end
+
+priv def mcp_tool_err(msg: String) -> json.JsonValue
+  item = Array[json.JsonField].new()
+  item.push(json.JsonField.new("type", json.j_str("text")))
+  item.push(json.JsonField.new("text", json.j_str(msg)))
+  carr = Array[json.JsonValue].new()
+  carr.push(json.j_obj(item))
+  res = Array[json.JsonField].new()
+  res.push(json.JsonField.new("content", json.j_arr(carr)))
+  res.push(json.JsonField.new("isError", json.j_bool(true)))
+  json.j_obj(res)
+end
+
+priv def jsonrpc_ok(req_id: json.JsonValue, result_v: json.JsonValue) -> json.JsonValue
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("jsonrpc", json.j_str("2.0")))
+  fs.push(json.JsonField.new("id", req_id))
+  fs.push(json.JsonField.new("result", result_v))
+  json.j_obj(fs)
+end
+
+priv def jsonrpc_err(req_id: json.JsonValue, code: I64, msg: String) -> json.JsonValue
+  ef = Array[json.JsonField].new()
+  ef.push(json.JsonField.new("code", json.j_int(code)))
+  ef.push(json.JsonField.new("message", json.j_str(msg)))
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("jsonrpc", json.j_str("2.0")))
+  fs.push(json.JsonField.new("id", req_id))
+  fs.push(json.JsonField.new("error", json.j_obj(ef)))
+  json.j_obj(fs)
+end
+
+priv def call_mcp_tool(tname: String, args: json.JsonValue, default_db: String) -> json.JsonValue
+  db_path = json.obj_get_str(args, "db") ?? default_db
+  if db_path.len == 0
+    db_path = default_db
+  end
+
+  db_r = db.open_graph_db(db_path, true)
+  gdb = match db_r
+  when .ok(d)
+    d
+  when .err(e)
+    return mcp_tool_err(e)
+  end
+  defer gdb.close()
+
+  if tname == "sightline_explore"
+    q = str.trim(json.obj_get_str(args, "query") ?? "")
+    if q.len == 0
+      return mcp_tool_err("missing required argument 'query'")
+    end
+    hops = (json.obj_get_i64(args, "hops") ?? 2).to_i32
+    repo = json.obj_get_str(args, "repo") ?? ""
+    snips = json.obj_get_bool(args, "snippets") ?? true
+    lim = json.obj_get_i64(args, "limit") ?? 8
+    match query.explore_symbol(gdb, q, hops, repo, snips, lim)
+    when .ok(er)
+      return mcp_tool_ok(query.render_explore_json(er))
+    when .err(e)
+      return mcp_tool_err(e)
+    end
+  elsif tname == "sightline_search"
+    q = str.trim(json.obj_get_str(args, "query") ?? "")
+    if q.len == 0
+      return mcp_tool_err("missing required argument 'query'")
+    end
+    repo = json.obj_get_str(args, "repo") ?? ""
+    kind = json.obj_get_str(args, "kind") ?? ""
+    lim = json.obj_get_i64(args, "limit") ?? 15
+    match query.search_nodes(gdb, q, repo, kind, lim, false)
+    when .ok(hits)
+      return mcp_tool_ok(query.render_search_json(q, hits))
+    when .err(e)
+      return mcp_tool_err(e)
+    end
+  elsif tname == "sightline_callers"
+    sym = str.trim(json.obj_get_str(args, "symbol") ?? "")
+    if sym.len == 0
+      return mcp_tool_err("missing required argument 'symbol'")
+    end
+    repo = json.obj_get_str(args, "repo") ?? ""
+    lim = json.obj_get_i64(args, "limit") ?? 50
+    match query.query_callers_by_name(gdb, sym, repo, lim)
+    when .ok(edges)
+      return mcp_tool_ok(query.render_edges_json("callers", sym, edges))
+    when .err(e)
+      return mcp_tool_err(e)
+    end
+  elsif tname == "sightline_impact"
+    tgt = str.trim(json.obj_get_str(args, "target") ?? "")
+    if tgt.len == 0
+      return mcp_tool_err("missing required argument 'target'")
+    end
+    hops = (json.obj_get_i64(args, "hops") ?? 4).to_i32
+    repo = json.obj_get_str(args, "repo") ?? ""
+    match query.impact_target(gdb, tgt, hops, repo, 250)
+    when .ok(ir)
+      return mcp_tool_ok(query.render_impact_json(ir))
+    when .err(e)
+      return mcp_tool_err(e)
+    end
+  elsif tname == "sightline_graph"
+    tgt = str.trim(json.obj_get_str(args, "target") ?? "")
+    fmt = json.obj_get_str(args, "format") ?? "png"
+    hops = (json.obj_get_i64(args, "hops") ?? 2).to_i32
+    repo = json.obj_get_str(args, "repo") ?? ""
+    lim = json.obj_get_i64(args, "limit") ?? 32
+    out_nm = json.obj_get_str(args, "out") ?? ""
+    match graph_render.generate_and_write_graph(gdb, tgt, hops, repo, lim, fmt, out_nm)
+    when .ok(gr)
+      return mcp_tool_ok(graph_render.render_graph_result_json(gr))
+    when .err(e)
+      return mcp_tool_err(e)
+    end
+  elsif tname == "sightline_repos"
+    match query.list_repos(gdb)
+    when .ok(rs)
+      return mcp_tool_ok(query.render_repos_json(rs))
+    when .err(e)
+      return mcp_tool_err(e)
+    end
+  end
+
+  mcp_tool_err("unknown tool '#{tname}'")
+end
+
+def dispatch_mcp_json(req: json.JsonValue, default_db: String) -> json.JsonValue?
+  if json.as_obj(req) == nil
+    return jsonrpc_err(json.j_null(), -32600, "Invalid Request: expected JSON object")
+  end
+  id_node = json.obj_get(req, "id")
+  method = json.obj_get_str(req, "method") ?? ""
+  if method.len == 0
+    if id_node == nil
+      return nil
+    end
+    return jsonrpc_err(id_node, -32600, "Invalid Request: missing 'method'")
+  end
+
+  # Notifications (no id) do not receive a JSON-RPC response
+  if id_node == nil
+    return nil
+  end
+
+  params = json.obj_get(req, "params") ?? json.j_obj(Array[json.JsonField].new())
+
+  if method == "initialize"
+    cver = json.obj_get_str(params, "protocolVersion") ?? "2025-03-26"
+    neg = "2025-03-26"
+    if cver == "2024-11-05" or cver == "2025-03-26" or cver == "2025-06-18"
+      neg = cver
+    end
+    tcap = Array[json.JsonField].new()
+    tcap.push(json.JsonField.new("listChanged", json.j_bool(false)))
+    caps = Array[json.JsonField].new()
+    caps.push(json.JsonField.new("tools", json.j_obj(tcap)))
+
+    sinfo = Array[json.JsonField].new()
+    sinfo.push(json.JsonField.new("name", json.j_str("sightline")))
+    sinfo.push(json.JsonField.new("version", json.j_str(sightline_version())))
+
+    res = Array[json.JsonField].new()
+    res.push(json.JsonField.new("protocolVersion", json.j_str(neg)))
+    res.push(json.JsonField.new("capabilities", json.j_obj(caps)))
+    res.push(json.JsonField.new("serverInfo", json.j_obj(sinfo)))
+    res.push(json.JsonField.new("instructions", json.j_str("Local code-knowledge-graph MCP server. Use sightline_explore, sightline_search, sightline_callers, sightline_impact, and sightline_repos.")))
+    return jsonrpc_ok(id_node, json.j_obj(res))
+  end
+
+  if method == "ping"
+    return jsonrpc_ok(id_node, json.j_obj(Array[json.JsonField].new()))
+  end
+
+  if method == "tools/list"
+    res = Array[json.JsonField].new()
+    res.push(json.JsonField.new("tools", build_tools_list()))
+    return jsonrpc_ok(id_node, json.j_obj(res))
+  end
+
+  if method == "tools/call"
+    tname = json.obj_get_str(params, "name") ?? ""
+    targs = json.obj_get(params, "arguments") ?? json.j_obj(Array[json.JsonField].new())
+    if json.as_obj(targs) == nil
+      return jsonrpc_err(id_node, -32602, "Invalid params: 'arguments' must be a JSON object")
+    end
+    if tname != "sightline_explore" and tname != "sightline_search" and \
+       tname != "sightline_callers" and tname != "sightline_impact" and tname != "sightline_repos"
+      return jsonrpc_err(id_node, -32602, "Unknown tool '#{tname}'")
+    end
+    return jsonrpc_ok(id_node, call_mcp_tool(tname, targs, default_db))
+  end
+
+  jsonrpc_err(id_node, -32601, "Method not found: '#{method}'")
+end
+
+def dispatch_mcp_line(raw_line: String, default_db: String) -> String?
+  pr = json.parse(raw_line)
+  match pr
+  when .err(e)
+    return json.stringify(jsonrpc_err(json.j_null(), -32700, "Parse error: #{e}"))
+  when .ok(req)
+    resp = dispatch_mcp_json(req, default_db)
+    if resp == nil
+      return nil
+    end
+    return json.stringify(resp)
+  end
+  nil
+end
+
+def run_mcp_server(default_db: String) -> I32
+  stdio = McpStdioTransport.new()
+  while true
+    msg = stdio.read_message()
+    if msg == nil
+      break
+    end
+    match json.parse(msg)
+    when .err(e)
+      stdio.send_json(jsonrpc_err(json.j_null(), -32700, "Parse error: #{e}"))
+    when .ok(req)
+      if json.as_obj(req) != nil and (json.obj_get_str(req, "method") ?? "") == "exit"
+        break
+      end
+      resp = dispatch_mcp_json(req, default_db)
+      if resp != nil
+        stdio.send_json(resp)
+      end
+    end
+  end
+  0
+end

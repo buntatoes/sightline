@@ -1,0 +1,530 @@
+# Cross-file and cross-repo edge resolution pass over indexed graph nodes and imports.
+
+import "hl_sqlite" as sqlite
+import "std/map" as map
+import "std/path" as path
+import "std/result"
+import "std/str" as str
+import "types"
+import "util"
+
+priv class FileRec
+  file_id: I64
+  file_node_id: I64
+  repo_id: I64
+  repo_name: String
+  rel_path: String
+  lang: String
+
+  def initialize(@file_id: I64, @file_node_id: I64, @repo_id: I64, @repo_name: String, @rel_path: String, @lang: String)
+  end
+end
+
+priv class SymCand
+  node_id: I64
+  repo_id: I64
+  file_id: I64
+  kind: String
+  parent_qual: String
+  is_public: Bool
+  is_export: Bool
+  is_decl: Bool
+
+  def initialize(
+    @node_id: I64,
+    @repo_id: I64,
+    @file_id: I64,
+    @kind: String,
+    @parent_qual: String,
+    @is_public: Bool,
+    @is_export: Bool,
+    @is_decl: Bool
+  )
+  end
+end
+
+priv class ImpTarget
+  alias: String
+  spec: String
+  resolved_file_id: I64
+  resolved_file_node_id: I64
+
+  def initialize(@alias: String, @spec: String, @resolved_file_id: I64, @resolved_file_node_id: I64)
+  end
+end
+
+priv class EdgeToResolve
+  edge_id: I64
+  src_file_id: I64
+  src_repo_id: I64
+  src_rel_path: String
+  kind: String
+  dst_name: String
+  dst_hint: String
+
+  def initialize(
+    @edge_id: I64,
+    @src_file_id: I64,
+    @src_repo_id: I64,
+    @src_rel_path: String,
+    @kind: String,
+    @dst_name: String,
+    @dst_hint: String
+  )
+  end
+end
+
+priv def add_cand_list(tbl: map.StrKeyMap[Array[SymCand]], key: String, c: SymCand) -> Void
+  ex = tbl.get(key)
+  if ex == nil
+    arr = Array[SymCand].new()
+    arr.push(c)
+    tbl.set(key, arr)
+  else
+    ex.push(c)
+  end
+end
+
+priv def add_file_list(tbl: map.StrKeyMap[Array[FileRec]], key: String, f: FileRec) -> Void
+  ex = tbl.get(key)
+  if ex == nil
+    arr = Array[FileRec].new()
+    arr.push(f)
+    tbl.set(key, arr)
+  else
+    ex.push(f)
+  end
+end
+
+priv def pick_best_file_for_import(
+  src_repo_id: I64,
+  src_rel_path: String,
+  spec: String,
+  by_repo_rel: map.StrKeyMap[FileRec],
+  by_rel_no_ext: map.StrKeyMap[Array[FileRec]],
+  by_pkg_entry: map.StrKeyMap[Array[FileRec]],
+  by_base: map.StrKeyMap[Array[FileRec]]
+) -> FileRec?
+  norm_spec = util.norm_slashes(spec)
+  if norm_spec.len == 0
+    return nil
+  end
+
+  # 1. Relative path from src file directory within same repo (e.g. "../core/types.zig", "cli")
+  src_dir = path.dirname(src_rel_path)
+  rel_cand = util.clean_lex_path(path.join(src_dir, norm_spec))
+  f1 = by_repo_rel.get("#{src_repo_id}:#{rel_cand}")
+  if f1 != nil
+    return f1
+  end
+  # Try with extensions in same dir
+  exts: Array[String] = [".hln", ".zig", ".h", ".hpp", ".c", ".cpp"]
+  ei: Usize = 0
+  while ei < exts.len
+    fc = by_repo_rel.get("#{src_repo_id}:#{rel_cand}#{exts[ei]}")
+    if fc != nil
+      return fc
+    end
+    ei += 1
+  end
+
+  # 2. Same repo `src/<spec>.hln` or `<spec>.hln`
+  f_repo_exact = by_repo_rel.get("#{src_repo_id}:#{norm_spec}")
+  if f_repo_exact != nil
+    return f_repo_exact
+  end
+  f_repo_src = by_repo_rel.get("#{src_repo_id}:src/#{norm_spec}.hln")
+  if f_repo_src != nil
+    return f_repo_src
+  end
+  f_repo_hln = by_repo_rel.get("#{src_repo_id}:#{norm_spec}.hln")
+  if f_repo_hln != nil
+    return f_repo_hln
+  end
+
+  # 3. Cross-repo package / module entry match (e.g. "hl_sqlite" -> repo hl_sqlite src/lib.hln,
+  #    or "std/fs" -> repo h-lang std/fs.hln, or "hl_sqlite/lib" -> hl_sqlite src/lib.hln)
+  pk_list = by_pkg_entry.get(norm_spec)
+  if pk_list != nil and pk_list.len > 0
+    # Prefer same repo if present, else first cross-repo match
+    pi: Usize = 0
+    while pi < pk_list.len
+      if pk_list[pi].repo_id == src_repo_id
+        return pk_list[pi]
+      end
+      pi += 1
+    end
+    return pk_list[0]
+  end
+
+  # 4. Normalized path without extension or header suffix (e.g. "std/fs" or "vulkan/vulkan.h")
+  no_ext = norm_spec
+  if path.extension(norm_spec).len > 0
+    dir_p = path.dirname(norm_spec)
+    st_p = util.strip_ext(norm_spec)
+    if dir_p == "." or dir_p.len == 0
+      no_ext = st_p
+    else
+      no_ext = dir_p + "/" + st_p
+    end
+  end
+  ne_list = by_rel_no_ext.get(norm_spec)
+  if ne_list == nil
+    ne_list = by_rel_no_ext.get(no_ext)
+  end
+  if ne_list != nil and ne_list.len > 0
+    ni: Usize = 0
+    while ni < ne_list.len
+      if ne_list[ni].repo_id == src_repo_id
+        return ne_list[ni]
+      end
+      ni += 1
+    end
+    if ne_list.len == 1
+      return ne_list[0]
+    end
+    return ne_list[0]
+  end
+
+  # 5. Unique basename fallback (e.g. #include "my_header.h")
+  base_nm = util.basename_str(norm_spec)
+  b_list = by_base.get(base_nm)
+  if b_list != nil and b_list.len > 0
+    same_cnt: Usize = 0
+    same_rec: FileRec? = nil
+    bi: Usize = 0
+    while bi < b_list.len
+      if b_list[bi].repo_id == src_repo_id
+        same_cnt += 1
+        same_rec = b_list[bi]
+      end
+      bi += 1
+    end
+    if same_cnt == 1 and same_rec != nil
+      return same_rec
+    end
+    if b_list.len == 1
+      return b_list[0]
+    end
+  end
+
+  nil
+end
+
+priv def pick_from_cands(
+  cands: Array[SymCand],
+  target_file_id: I64,
+  src_repo_id: I64,
+  require_public: Bool,
+  prefer_parent_hint: String
+) -> I64?
+  best_id: I64 = -1
+  best_score: I32 = -1
+  i: Usize = 0
+  while i < cands.len
+    c = cands[i]
+    if require_public and !c.is_public and !c.is_export
+      i += 1
+      next
+    end
+    if target_file_id >= 0 and c.file_id != target_file_id
+      i += 1
+      next
+    end
+    sc: I32 = 1
+    if c.repo_id == src_repo_id
+      sc += 10
+    end
+    if !c.is_decl
+      sc += 20
+    end
+    if c.is_export
+      sc += 5
+    end
+    if prefer_parent_hint.len > 0 and str.ends_with(c.parent_qual, "::#{prefer_parent_hint}")
+      sc += 40
+    end
+    if sc > best_score
+      best_score = sc
+      best_id = c.node_id
+    end
+    i += 1
+  end
+  if best_id >= 0
+    return best_id
+  end
+  nil
+end
+
+def resolve_graph(db: sqlite.SqliteDb) -> Result[I64, String]
+  # Reset edges whose target node was deleted during re-index
+  _ = db.exec("UPDATE edges SET resolved = 0 WHERE dst_node_id IS NULL AND resolved != 0;")?
+
+  # 1. Load file nodes + file metadata
+  by_file_id = map.StrKeyMap[FileRec].new()
+  by_repo_rel = map.StrKeyMap[FileRec].new()
+  by_rel_no_ext = map.StrKeyMap[Array[FileRec]].new()
+  by_pkg_entry = map.StrKeyMap[Array[FileRec]].new()
+  by_base = map.StrKeyMap[Array[FileRec]].new()
+
+  fst = db.prepare(
+    "SELECT f.id, n.id, f.repo_id, r.name, f.rel_path, f.lang " + \
+    "FROM files f " + \
+    "JOIN repos r ON r.id = f.repo_id " + \
+    "JOIN nodes n ON n.file_id = f.id AND n.kind = 'file';"
+  )?
+  defer fst.finalize()
+  while fst.step()?
+    fid = fst.col_i64(0)
+    fnid = fst.col_i64(1)
+    rid = fst.col_i64(2)
+    rname = fst.col_text(3)
+    rpath = util.norm_slashes(fst.col_text(4))
+    lang = fst.col_text(5)
+    rec = FileRec.new(fid, fnid, rid, rname, rpath, lang)
+    by_file_id.set("#{fid}", rec)
+    by_repo_rel.set("#{rid}:#{rpath}", rec)
+    base_nm = util.basename_str(rpath)
+    add_file_list(by_base, base_nm, rec)
+
+    dir_p = path.dirname(rpath)
+    stem_p = util.strip_ext(rpath)
+    no_ext = stem_p
+    if dir_p != "." and dir_p.len > 0
+      no_ext = dir_p + "/" + stem_p
+    end
+    add_file_list(by_rel_no_ext, rpath, rec)
+    add_file_list(by_rel_no_ext, no_ext, rec)
+
+    # Also register package-relative module forms:
+    # - If rpath is "src/lib.hln", register "<repo_name>" and "<repo_name>/lib"
+    # - If rpath is "hl_sqlite/src/lib.hln" (monorepo), register "hl_sqlite" and "hl_sqlite/lib"
+    # - If rpath is "src/foo.hln", register "<repo_name>/foo" and "foo"
+    if rpath == "src/lib.hln" or rpath == "src/main.hln" or rpath == "src/root.zig"
+      add_file_list(by_pkg_entry, rname, rec)
+    end
+    if str.starts_with(rpath, "src/")
+      sub_no_src = no_ext.slice(4, no_ext.len).to_string
+      add_file_list(by_pkg_entry, sub_no_src, rec)
+      add_file_list(by_pkg_entry, "#{rname}/#{sub_no_src}", rec)
+    end
+    if str.ends_with(rpath, "/src/lib.hln")
+      pkg_sub = rpath.slice(0, rpath.len - 12).to_string
+      add_file_list(by_pkg_entry, pkg_sub, rec)
+      add_file_list(by_pkg_entry, util.basename_str(pkg_sub), rec)
+    end
+    add_file_list(by_pkg_entry, "#{rname}/#{no_ext}", rec)
+  end
+
+  # 2. Load file_imports & resolve target files per file_id
+  imps_by_file = map.StrKeyMap[Array[ImpTarget]].new()
+  ist = db.prepare(
+    "SELECT fi.file_id, fi.repo_id, f.rel_path, fi.alias, fi.target_spec " + \
+    "FROM file_imports fi JOIN files f ON f.id = fi.file_id;"
+  )?
+  defer ist.finalize()
+  while ist.step()?
+    fid = ist.col_i64(0)
+    rid = ist.col_i64(1)
+    rpath = ist.col_text(2)
+    alias = ist.col_text(3)
+    spec = ist.col_text(4)
+    tf = pick_best_file_for_import(rid, rpath, spec, by_repo_rel, by_rel_no_ext, by_pkg_entry, by_base)
+    tfid: I64 = -1
+    tfnid: I64 = -1
+    if tf != nil
+      tfid = tf.file_id
+      tfnid = tf.file_node_id
+    end
+    fk = "#{fid}"
+    cur = imps_by_file.get(fk)
+    it = ImpTarget.new(alias, spec, tfid, tfnid)
+    if cur == nil
+      arr = Array[ImpTarget].new()
+      arr.push(it)
+      imps_by_file.set(fk, arr)
+    else
+      cur.push(it)
+    end
+  end
+
+  # 3. Load symbol nodes for call/ref/extends resolution
+  syms_by_file_name = map.StrKeyMap[SymCand].new()
+  syms_by_name = map.StrKeyMap[Array[SymCand]].new()
+  syms_by_qual = map.StrKeyMap[I64].new()
+  syms_by_export = map.StrKeyMap[I64].new()
+
+  nst = db.prepare(
+    "SELECT id, repo_id, file_id, qual_name, name, kind, parent_qual, is_public, is_export, doc " + \
+    "FROM nodes WHERE kind != 'file';"
+  )?
+  defer nst.finalize()
+  while nst.step()?
+    nid = nst.col_i64(0)
+    rid = nst.col_i64(1)
+    fid = nst.col_i64(2)
+    qname = nst.col_text(3)
+    sname = nst.col_text(4)
+    skind = nst.col_text(5)
+    pqual = nst.col_text(6)
+    is_pub = nst.col_bool(7)
+    is_exp = nst.col_bool(8)
+    doc = nst.col_text(9)
+    is_decl = (doc == "decl")
+    cand = SymCand.new(nid, rid, fid, skind, pqual, is_pub, is_exp, is_decl)
+    syms_by_qual.set(qname, nid)
+    if str.starts_with(doc, "export=")
+      ex_sym = doc.slice(7, doc.len).to_string
+      if ex_sym.len > 0
+        syms_by_export.set(ex_sym, nid)
+      end
+    end
+    fn_key = "#{fid}:#{sname}"
+    ex_local = syms_by_file_name.get(fn_key)
+    if ex_local == nil or (!is_decl and ex_local.is_decl)
+      syms_by_file_name.set(fn_key, cand)
+    end
+    add_cand_list(syms_by_name, sname, cand)
+  end
+
+  # 4. Load unresolved edges
+  pending = Array[EdgeToResolve].new()
+  est = db.prepare(
+    "SELECT e.id, n.file_id, n.repo_id, n.rel_path, e.kind, e.dst_name, e.dst_hint " + \
+    "FROM edges e JOIN nodes n ON n.id = e.src_node_id " + \
+    "WHERE e.resolved = 0;"
+  )?
+  defer est.finalize()
+  while est.step()?
+    pending.push(EdgeToResolve.new(
+      est.col_i64(0),
+      est.col_i64(1),
+      est.col_i64(2),
+      est.col_text(3),
+      est.col_text(4),
+      est.col_text(5),
+      est.col_text(6)
+    ))
+  end
+
+  # 5. Resolve and batch-update
+  upd = db.prepare("UPDATE edges SET dst_node_id = ?1, resolved = 1 WHERE id = ?2;")?
+  defer upd.finalize()
+
+  resolved_cnt: I64 = 0
+  pi: Usize = 0
+  while pi < pending.len
+    ed = pending[pi]
+    target_nid: I64? = nil
+
+    if ed.kind == "contains"
+      target_nid = syms_by_qual.get(ed.dst_name)
+    elsif ed.kind == "imports"
+      tf = pick_best_file_for_import(ed.src_repo_id, ed.src_rel_path, ed.dst_name, by_repo_rel, by_rel_no_ext, by_pkg_entry, by_base)
+      if tf != nil
+        target_nid = tf.file_node_id
+      end
+    else
+      # calls, references, extends, implements
+      fk = "#{ed.src_file_id}"
+      imps = imps_by_file.get(fk)
+
+      # A. Alias-qualified target (`sqlite.open(...)` -> imported file)
+      if ed.dst_hint.len > 0 and imps != nil
+        ii: Usize = 0
+        while ii < imps.len
+          imp = imps[ii]
+          if imp.alias == ed.dst_hint and imp.resolved_file_id >= 0
+            c_imp = syms_by_file_name.get("#{imp.resolved_file_id}:#{ed.dst_name}")
+            if c_imp != nil
+              target_nid = c_imp.node_id
+              break
+            end
+          end
+          ii += 1
+        end
+      end
+
+      # B. Direct match in same file
+      if target_nid == nil
+        c_same = syms_by_file_name.get("#{ed.src_file_id}:#{ed.dst_name}")
+        if c_same != nil
+          target_nid = c_same.node_id
+        end
+      end
+
+      # C. Direct match in any file imported by src_file_id
+      if target_nid == nil and imps != nil
+        ii2: Usize = 0
+        while ii2 < imps.len
+          imp2 = imps[ii2]
+          if imp2.resolved_file_id >= 0
+            c_imp2 = syms_by_file_name.get("#{imp2.resolved_file_id}:#{ed.dst_name}")
+            if c_imp2 != nil and (c_imp2.is_public or c_imp2.is_export)
+              target_nid = c_imp2.node_id
+              break
+            end
+          end
+          ii2 += 1
+        end
+      end
+
+      # D. Exported C-ABI symbol match
+      if target_nid == nil
+        target_nid = syms_by_export.get(ed.dst_name)
+      end
+
+      # E. Same-repo public match, then cross-repo public match (preferring definition + hint match)
+      if target_nid == nil
+        cands = syms_by_name.get(ed.dst_name)
+        if cands != nil
+          # Prefer same-repo match first
+          same_repo_cands = Array[SymCand].new()
+          ci: Usize = 0
+          while ci < cands.len
+            if cands[ci].repo_id == ed.src_repo_id
+              same_repo_cands.push(cands[ci])
+            end
+            ci += 1
+          end
+          if same_repo_cands.len > 0
+            target_nid = pick_from_cands(same_repo_cands, -1, ed.src_repo_id, false, ed.dst_hint)
+          end
+          # Cross-repo public match (only when unambiguous or exported!)
+          if target_nid == nil
+            pub_cnt: Usize = 0
+            pub_id: I64 = -1
+            xi: Usize = 0
+            while xi < cands.len
+              xc = cands[xi]
+              if (xc.is_public or xc.is_export) and !xc.is_decl
+                pub_cnt += 1
+                pub_id = xc.node_id
+              end
+              xi += 1
+            end
+            if pub_cnt == 1 and pub_id >= 0
+              target_nid = pub_id
+            elsif ed.dst_hint.len > 0
+              target_nid = pick_from_cands(cands, -1, ed.src_repo_id, true, ed.dst_hint)
+            end
+          end
+        end
+      end
+    end
+
+    if target_nid != nil
+      if resolved_cnt > 0
+        _ = upd.reset()?
+        _ = upd.clear_bindings()?
+      end
+      _ = upd.bind_i64(1, target_nid)?
+      _ = upd.bind_i64(2, ed.edge_id)?
+      _ = upd.step()?
+      resolved_cnt += 1
+    end
+    pi += 1
+  end
+
+  Result[I64, String].ok(resolved_cnt)
+end

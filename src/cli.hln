@@ -1,0 +1,649 @@
+# Command-line interface for sightline.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/io" as io
+import "std/json" as json
+import "std/path" as path
+import "std/process" as proc
+import "std/result"
+import "std/str" as str
+import "census"
+import "db"
+import "graph_render"
+import "indexer"
+import "mcp"
+import "query"
+import "types"
+import "util"
+
+class CliOpts
+  config_path: String
+  db_path: String
+  out_path: String
+  format: String
+  repo_name: String
+  kind_filter: String
+  hops: I32
+  limit: I64
+  max_bytes: I64
+  include_tests: Bool
+  has_include_tests: Bool
+  snippets: Bool
+  json_mode: Bool
+  force: Bool
+  dry_run: Bool
+  hlc_symbols: Bool
+  ignores: Array[String]
+  positionals: Array[String]
+
+  def initialize()
+    @config_path = ""
+    @db_path = ""
+    @out_path = ""
+    @format = "png"
+    @repo_name = ""
+    @kind_filter = ""
+    @hops = -1
+    @limit = -1
+    @max_bytes = -1
+    @include_tests = false
+    @has_include_tests = false
+    @snippets = true
+    @json_mode = false
+    @force = false
+    @dry_run = false
+    @hlc_symbols = false
+    @ignores = Array[String].new()
+    @positionals = Array[String].new()
+  end
+end
+
+def usage_text() -> String
+  "sightline #{sightline_version()} — local multi-language code knowledge graph & MCP server\n\n" + \
+  "Usage:\n" + \
+  "  sightline census [path...] [options]     Scan repos and write sightline.json\n" + \
+  "  sightline sync [path...] [options]       Incrementally index files into SQLite FTS5 graph\n" + \
+  "  sightline index [path...] [options]      Alias for sync\n" + \
+  "  sightline explore <query> [options]      Search + snippets + callers + callees + BFS blast radius\n" + \
+  "  sightline impact <target> [options]      Transitive reverse blast radius grouped by repo & file\n" + \
+  "  sightline search <query> [options]       Ranked FTS5 symbol search\n" + \
+  "  sightline callers <symbol> [options]     Direct callers and referencers\n" + \
+  "  sightline callees <symbol> [options]     Direct callees, references, and imports\n" + \
+  "  sightline graph [target] [options]       Render visual graph to Pictures/sightline/ (png|svg|html|dot|mermaid)\n" + \
+  "  sightline repos [options]                List indexed repositories\n" + \
+  "  sightline stats [options]                Show graph statistics\n" + \
+  "  sightline mcp [options]                  Run JSON-RPC 2.0 stdio MCP server\n\n" + \
+  "Options:\n" + \
+  "  --config <path>                          Config file path (default: sightline.json)\n" + \
+  "  --db <path>                              SQLite graph DB path (default: .sightline/graph.db)\n" + \
+  "  --out <path>                             Output config path or graph filename (routed to Pictures/sightline/)\n" + \
+  "  --format <png|svg|html|dot|mermaid>      Visual graph format (default: png)\n" + \
+  "  --repo, --name <name>                    Repository name filter or override\n" + \
+  "  --kind <kind>                            Filter search by node kind (fn|method|struct|class|file)\n" + \
+  "  --hops <N>                               BFS hop depth (explore default: 2, impact default: 4)\n" + \
+  "  --limit <N>                              Max results\n" + \
+  "  --snippets | --no-snippets               Toggle line-numbered snippets in explore\n" + \
+  "  --include-tests                          Include test/example/bench files in census/sync\n" + \
+  "  --ignore <glob>                          Exclude matching relative path glob (repeatable)\n" + \
+  "  --max-bytes <N>                          Skip source files larger than N bytes\n" + \
+  "  --hlc-symbols                            Enrich H symbols via hlc --mcp when available\n" + \
+  "  --force                                  Re-parse all files ignoring mtime/SHA-256 cache\n" + \
+  "  --dry-run                                Print census report without writing sightline.json\n" + \
+  "  --json                                   Emit strict JSON output\n" + \
+  "  -h, --help                               Show this help\n" + \
+  "  -v, --version                            Show version\n"
+end
+
+priv struct EqSplit
+  flag: String
+  value: String?
+end
+
+priv class LoadedConfig
+  config: SightlineConfig
+  base_dir: String
+
+  def initialize(@config: SightlineConfig, @base_dir: String)
+  end
+end
+
+priv def fail_cli(msg: String) -> I32
+  proc.eputs("sightline: #{msg}")
+  2
+end
+
+priv def split_eq(arg: String) -> EqSplit
+  i: Usize = 0
+  while i < arg.len
+    if arg[i] == '='
+      k = arg.slice(0, i).to_string
+      v = arg.slice(i + 1, arg.len).to_string
+      return EqSplit { flag: k, value: v }
+    end
+    i += 1
+  end
+  EqSplit { flag: arg, value: nil }
+end
+
+priv def parse_cli_opts(args: Array[String], start_i: Usize) -> Result[CliOpts, String]
+  opts = CliOpts.new()
+  stop_flags = false
+  i = start_i
+  while i < args.len
+    arg = args[i]
+    if stop_flags
+      opts.positionals.push(arg)
+      i += 1
+      next
+    end
+    if arg == "--"
+      stop_flags = true
+      i += 1
+      next
+    end
+    if arg == "--json"
+      opts.json_mode = true
+      i += 1
+      next
+    elsif arg == "--include-tests"
+      opts.include_tests = true
+      opts.has_include_tests = true
+      i += 1
+      next
+    elsif arg == "--snippets"
+      opts.snippets = true
+      i += 1
+      next
+    elsif arg == "--no-snippets"
+      opts.snippets = false
+      i += 1
+      next
+    elsif arg == "--force"
+      opts.force = true
+      i += 1
+      next
+    elsif arg == "--dry-run"
+      opts.dry_run = true
+      i += 1
+      next
+    elsif arg == "--hlc-symbols"
+      opts.hlc_symbols = true
+      i += 1
+      next
+    elsif arg == "-h" or arg == "--help"
+      proc.print(usage_text())
+      proc.exit(0)
+    elsif arg == "-v" or arg == "--version"
+      proc.print("sightline #{sightline_version()}\n")
+      proc.exit(0)
+    end
+
+    if str.starts_with(arg, "--")
+      eq = split_eq(arg)
+      flag = eq.flag
+      inline_v = eq.value
+      val = ""
+      if inline_v != nil
+        val = inline_v
+      else
+        if i + 1 >= args.len
+          return Result[CliOpts, String].err("missing value for #{flag}")
+        end
+        i += 1
+        val = args[i]
+      end
+
+      if flag == "--config"
+        opts.config_path = val
+      elsif flag == "--db"
+        opts.db_path = val
+      elsif flag == "--out"
+        opts.out_path = val
+      elsif flag == "--format"
+        opts.format = val
+      elsif flag == "--repo" or flag == "--name"
+        opts.repo_name = val
+      elsif flag == "--kind"
+        opts.kind_filter = val
+      elsif flag == "--ignore"
+        opts.ignores.push(val)
+      elsif flag == "--hops"
+        hv = str.parse_i64(val)
+        if hv == nil or hv < 0
+          return Result[CliOpts, String].err("invalid --hops value '#{val}'")
+        end
+        opts.hops = hv.to_i32
+      elsif flag == "--limit"
+        lv = str.parse_i64(val)
+        if lv == nil or lv < 1
+          return Result[CliOpts, String].err("invalid --limit value '#{val}'")
+        end
+        opts.limit = lv
+      elsif flag == "--max-bytes"
+        mb = str.parse_i64(val)
+        if mb == nil or mb < 0
+          return Result[CliOpts, String].err("invalid --max-bytes value '#{val}'")
+        end
+        opts.max_bytes = mb
+      else
+        return Result[CliOpts, String].err("unknown option '#{flag}'")
+      end
+    elsif str.starts_with(arg, "-") and arg.len > 1
+      return Result[CliOpts, String].err("unknown option '#{arg}'")
+    else
+      opts.positionals.push(arg)
+    end
+    i += 1
+  end
+  Result[CliOpts, String].ok(opts)
+end
+
+priv def resolve_effective_db_path(opts: CliOpts) -> String
+  if opts.db_path.len > 0
+    return opts.db_path
+  end
+  cfg_p = opts.config_path
+  if cfg_p.len == 0 and fs.is_file(default_config_name())
+    cfg_p = default_config_name()
+  end
+  if cfg_p.len > 0
+    match census.load_config_file(cfg_p)
+    when .ok(c)
+      return c.db_path
+    when .err(_)
+    end
+  end
+  default_db_rel_path()
+end
+
+priv def build_config_from_cli(opts: CliOpts, for_census: Bool) -> Result[LoadedConfig, String]
+  if opts.positionals.len == 0 and !for_census
+    cfg_p = opts.config_path
+    if cfg_p.len == 0 and fs.is_file(default_config_name())
+      cfg_p = default_config_name()
+    end
+    if cfg_p.len > 0
+      cfg = census.load_config_file(cfg_p)?
+      if opts.db_path.len > 0
+        cfg.db_path = util.resolve_abs_path(opts.db_path)
+      end
+      if opts.has_include_tests
+        cfg.include_tests = opts.include_tests
+      end
+      if opts.max_bytes >= 0
+        cfg.max_file_bytes = opts.max_bytes
+      end
+      ii: Usize = 0
+      while ii < opts.ignores.len
+        cfg.ignores.push(opts.ignores[ii])
+        ii += 1
+      end
+      return Result[LoadedConfig, String].ok(LoadedConfig.new(cfg, path.dirname(util.resolve_abs_path(cfg_p))))
+    end
+  end
+
+  cfg = SightlineConfig.new()
+  base_dir = env.cwd()
+  if for_census and opts.out_path.len > 0
+    base_dir = path.dirname(util.resolve_abs_path(opts.out_path))
+  end
+
+  if opts.db_path.len > 0
+    cfg.db_path = util.abs_from_base(base_dir, opts.db_path)
+  else
+    cfg.db_path = util.abs_from_base(base_dir, default_db_rel_path())
+  end
+  if opts.has_include_tests
+    cfg.include_tests = opts.include_tests
+  end
+  if opts.max_bytes >= 0
+    cfg.max_file_bytes = opts.max_bytes
+  end
+  ii2: Usize = 0
+  while ii2 < opts.ignores.len
+    cfg.ignores.push(opts.ignores[ii2])
+    ii2 += 1
+  end
+
+  targets = opts.positionals
+  if targets.len == 0
+    targets = ["."]
+  end
+  ti: Usize = 0
+  while ti < targets.len
+    t_abs = util.resolve_abs_path(targets[ti])
+    rname = census.derive_repo_name(t_abs)
+    if opts.repo_name.len > 0 and targets.len == 1
+      rname = opts.repo_name
+    end
+    cfg.repos.push(RepoSpec.new(rname, t_abs, cfg.include_tests))
+    ti += 1
+  end
+  Result[LoadedConfig, String].ok(LoadedConfig.new(cfg, base_dir))
+end
+
+priv def cmd_census(opts: CliOpts) -> I32
+  loaded = match build_config_from_cli(opts, true)
+  when .ok(pair)
+    pair
+  when .err(e)
+    return fail_cli(e)
+  end
+  cfg = loaded.config
+  base_dir = loaded.base_dir
+
+  out_cfg = opts.out_path
+  if out_cfg.len == 0
+    out_cfg = default_config_name()
+  end
+  cfg_dir = path.dirname(util.resolve_abs_path(out_cfg))
+
+  sums = Array[CensusRepoSummary].new()
+  ri: Usize = 0
+  while ri < cfg.repos.len
+    match census.scan_repo_census(cfg.repos[ri], cfg_dir, cfg.include_tests, cfg.max_file_bytes, cfg.ignores)
+    when .ok(s)
+      sums.push(s)
+    when .err(e)
+      return fail_cli(e)
+    end
+    ri += 1
+  end
+
+  if !opts.dry_run
+    match census.write_config_file(out_cfg, cfg)
+    when .ok(_)
+    when .err(e)
+      return fail_cli(e)
+    end
+  end
+
+  if opts.json_mode
+    arr = Array[json.JsonValue].new()
+    si: Usize = 0
+    while si < sums.len
+      s = sums[si]
+      rf = Array[json.JsonField].new()
+      rf.push(json.JsonField.new("name", json.j_str(s.name)))
+      rf.push(json.JsonField.new("root", json.j_str(s.rel_root)))
+      rf.push(json.JsonField.new("included_files", json.j_int(s.files.len.to_i64)))
+      rf.push(json.JsonField.new("h", json.j_int(s.h_count)))
+      rf.push(json.JsonField.new("c", json.j_int(s.c_count)))
+      rf.push(json.JsonField.new("cpp", json.j_int(s.cpp_count)))
+      rf.push(json.JsonField.new("zig", json.j_int(s.zig_count)))
+      rf.push(json.JsonField.new("skipped_dirs", json.j_int(s.skipped_dirs)))
+      rf.push(json.JsonField.new("skipped_files", json.j_int(s.skipped_files)))
+      rf.push(json.JsonField.new("skipped_tests", json.j_int(s.skipped_tests)))
+      rf.push(json.JsonField.new("skipped_large", json.j_int(s.skipped_large)))
+      arr.push(json.j_obj(rf))
+      si += 1
+    end
+    jf = Array[json.JsonField].new()
+    jf.push(json.JsonField.new("config_file", json.j_str(out_cfg)))
+    jf.push(json.JsonField.new("wrote_config", json.j_bool(!opts.dry_run)))
+    jf.push(json.JsonField.new("repos", json.j_arr(arr)))
+    proc.print(json.stringify(json.j_obj(jf)) + "\n")
+    return 0
+  end
+
+  _ = base_dir
+  bb = io.ByteBuf.new()
+  si2: Usize = 0
+  while si2 < sums.len
+    s = sums[si2]
+    bb.write_str("census [#{s.name}] root=#{s.rel_root}: #{s.files.len} file(s) (h=#{s.h_count} c=#{s.c_count} cpp=#{s.cpp_count} zig=#{s.zig_count}), skipped_dirs=#{s.skipped_dirs} skipped_files=#{s.skipped_files} skipped_tests=#{s.skipped_tests}\n")
+    si2 += 1
+  end
+  if !opts.dry_run
+    bb.write_str("wrote #{out_cfg}\n")
+  end
+  proc.print(bb.to_string())
+  0
+end
+
+priv def cmd_sync(opts: CliOpts) -> I32
+  loaded = match build_config_from_cli(opts, false)
+  when .ok(pair)
+    pair
+  when .err(e)
+    return fail_cli(e)
+  end
+  cfg = loaded.config
+  base_dir = loaded.base_dir
+
+  st = match indexer.sync_config(cfg, base_dir, opts.force, opts.hlc_symbols)
+  when .ok(s)
+    s
+  when .err(e)
+    return fail_cli(e)
+  end
+
+  if opts.json_mode
+    fs = Array[json.JsonField].new()
+    fs.push(json.JsonField.new("db", json.j_str(cfg.db_path)))
+    fs.push(json.JsonField.new("repos_synced", json.j_int(st.repos_synced)))
+    fs.push(json.JsonField.new("files_indexed", json.j_int(st.files_indexed)))
+    fs.push(json.JsonField.new("files_unchanged", json.j_int(st.files_unchanged)))
+    fs.push(json.JsonField.new("files_removed", json.j_int(st.files_removed)))
+    fs.push(json.JsonField.new("nodes_written", json.j_int(st.nodes_written)))
+    fs.push(json.JsonField.new("edges_written", json.j_int(st.edges_written)))
+    fs.push(json.JsonField.new("edges_resolved", json.j_int(st.edges_resolved)))
+    fs.push(json.JsonField.new("hlc_enriched", json.j_int(st.hlc_enriched)))
+    fs.push(json.JsonField.new("elapsed_ms", json.j_int(st.elapsed_ms)))
+    proc.print(json.stringify(json.j_obj(fs)) + "\n")
+    return 0
+  end
+
+  proc.print(
+    "sync: repos=#{st.repos_synced} indexed=#{st.files_indexed} unchanged=#{st.files_unchanged} " + \
+    "removed=#{st.files_removed} nodes=#{st.nodes_written} edges=#{st.edges_written} " + \
+    "resolved=#{st.edges_resolved} elapsed=#{st.elapsed_ms}ms\n"
+  )
+  0
+end
+
+def run_cli_argv(argv: Array[String]) -> I32
+  if argv.len <= 1
+    proc.print(usage_text())
+    return 0
+  end
+  cmd = argv[1]
+  if cmd == "-h" or cmd == "--help" or cmd == "help"
+    proc.print(usage_text())
+    return 0
+  elsif cmd == "-v" or cmd == "--version" or cmd == "version"
+    proc.print("sightline #{sightline_version()}\n")
+    return 0
+  end
+
+  opts = match parse_cli_opts(argv, 2)
+  when .ok(o)
+    o
+  when .err(e)
+    return fail_cli(e)
+  end
+
+  if cmd == "census"
+    return cmd_census(opts)
+  elsif cmd == "sync" or cmd == "index"
+    return cmd_sync(opts)
+  end
+
+  db_path = resolve_effective_db_path(opts)
+  if cmd == "mcp"
+    return mcp.run_mcp_server(db_path)
+  end
+
+  gdb = match db.open_graph_db(db_path, true)
+  when .ok(d)
+    d
+  when .err(e)
+    return fail_cli(e)
+  end
+  defer gdb.close()
+
+  if cmd == "explore"
+    if opts.positionals.len == 0
+      return fail_cli("explore requires a symbol or query")
+    end
+    q = str.join(opts.positionals, " ")
+    hops: I32 = 2
+    if opts.hops >= 0
+      hops = opts.hops
+    end
+    lim: I64 = 8
+    if opts.limit > 0
+      lim = opts.limit
+    end
+    match query.explore_symbol(gdb, q, hops, opts.repo_name, opts.snippets, lim)
+    when .ok(er)
+      if opts.json_mode
+        proc.print(query.render_explore_json(er))
+      else
+        proc.print(query.render_explore_text(er))
+      end
+      return 0
+    when .err(e)
+      return fail_cli(e)
+    end
+  elsif cmd == "impact"
+    if opts.positionals.len == 0
+      return fail_cli("impact requires a symbol or file path")
+    end
+    tgt = opts.positionals[0]
+    hops: I32 = 4
+    if opts.hops >= 0
+      hops = opts.hops
+    end
+    lim: I64 = 250
+    if opts.limit > 0
+      lim = opts.limit
+    end
+    match query.impact_target(gdb, tgt, hops, opts.repo_name, lim)
+    when .ok(ir)
+      if opts.json_mode
+        proc.print(query.render_impact_json(ir))
+      else
+        proc.print(query.render_impact_text(ir))
+      end
+      return 0
+    when .err(e)
+      return fail_cli(e)
+    end
+  elsif cmd == "search"
+    if opts.positionals.len == 0
+      return fail_cli("search requires a query")
+    end
+    q = str.join(opts.positionals, " ")
+    lim: I64 = 15
+    if opts.limit > 0
+      lim = opts.limit
+    end
+    match query.search_nodes(gdb, q, opts.repo_name, opts.kind_filter, lim, false)
+    when .ok(hits)
+      if opts.json_mode
+        proc.print(query.render_search_json(q, hits))
+      else
+        proc.print(query.render_search_text(q, hits))
+      end
+      return 0
+    when .err(e)
+      return fail_cli(e)
+    end
+  elsif cmd == "callers"
+    if opts.positionals.len == 0
+      return fail_cli("callers requires a symbol")
+    end
+    sym = opts.positionals[0]
+    lim: I64 = 50
+    if opts.limit > 0
+      lim = opts.limit
+    end
+    match query.query_callers_by_name(gdb, sym, opts.repo_name, lim)
+    when .ok(edges)
+      if opts.json_mode
+        proc.print(query.render_edges_json("callers", sym, edges))
+      else
+        proc.print(query.render_edges_text("Callers", sym, edges))
+      end
+      return 0
+    when .err(e)
+      return fail_cli(e)
+    end
+  elsif cmd == "callees"
+    if opts.positionals.len == 0
+      return fail_cli("callees requires a symbol")
+    end
+    sym = opts.positionals[0]
+    lim: I64 = 50
+    if opts.limit > 0
+      lim = opts.limit
+    end
+    match query.query_callees_by_name(gdb, sym, opts.repo_name, lim)
+    when .ok(edges)
+      if opts.json_mode
+        proc.print(query.render_edges_json("callees", sym, edges))
+      else
+        proc.print(query.render_edges_text("Callees", sym, edges))
+      end
+      return 0
+    when .err(e)
+      return fail_cli(e)
+    end
+  elsif cmd == "graph"
+    tgt = ""
+    if opts.positionals.len > 0
+      tgt = opts.positionals[0]
+    end
+    hops: I32 = 2
+    if opts.hops >= 0
+      hops = opts.hops
+    end
+    lim: I64 = 32
+    if opts.limit > 0
+      lim = opts.limit
+    end
+    match graph_render.generate_and_write_graph(gdb, tgt, hops, opts.repo_name, lim, opts.format, opts.out_path)
+    when .ok(gr)
+      if opts.json_mode
+        proc.print(graph_render.render_graph_result_json(gr))
+      else
+        proc.print("wrote #{gr.out_path} (#{gr.format}, #{gr.node_count} node(s), #{gr.edge_count} edge(s), #{gr.width}x#{gr.height})\n")
+      end
+      return 0
+    when .err(e)
+      return fail_cli(e)
+    end
+  elsif cmd == "repos"
+    match query.list_repos(gdb)
+    when .ok(rs)
+      if opts.json_mode
+        proc.print(query.render_repos_json(rs))
+      else
+        proc.print(query.render_repos_text(rs))
+      end
+      return 0
+    when .err(e)
+      return fail_cli(e)
+    end
+  elsif cmd == "stats"
+    match query.get_graph_stats(gdb, db_path, opts.repo_name)
+    when .ok(gs)
+      if opts.json_mode
+        proc.print(query.render_stats_json(gs))
+      else
+        proc.print(query.render_stats_text(gs))
+      end
+      return 0
+    when .err(e)
+      return fail_cli(e)
+    end
+  end
+
+  fail_cli("unknown subcommand '#{cmd}' (run 'sightline --help')")
+end
+
+def run_cli() -> I32
+  run_cli_argv(env.args())
+end

@@ -1,0 +1,190 @@
+# Optional hlc --mcp symbol enrichment (--hlc-symbols) for H source files.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/process" as proc
+import "std/str" as str
+import "types"
+
+class HlcSymEntry
+  name: String
+  kind: String
+  is_nogc: Bool
+  is_export: Bool
+  export_name: String
+
+  def initialize(@name: String, @kind: String, @is_nogc: Bool, @is_export: Bool, @export_name: String)
+  end
+end
+
+priv def mcp_req_line(id_val: I64, method: String, params_v: json.JsonValue) -> String
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("jsonrpc", json.j_str("2.0")))
+  fs.push(json.JsonField.new("id", json.j_int(id_val)))
+  fs.push(json.JsonField.new("method", json.j_str(method)))
+  fs.push(json.JsonField.new("params", params_v))
+  json.stringify(json.j_obj(fs)) + "\n"
+end
+
+priv def read_json_line_from_fd(f: fs.File) -> String?
+  # Simple byte-at-a-time line reader for MCP stdio responses
+  bytes = Array[U8].new()
+  buf = StaticArray[U8, 1].zero()
+  while true
+    r = f.read(buf.as_slice)
+    match r
+    when .err(_)
+      break
+    when .ok(n)
+      if n == 0
+        break
+      end
+      b = buf[0]
+      if b == '\n'
+        return bytes.as_slice.to_string
+      elsif b != '\r'
+        bytes.push(b)
+      end
+    end
+  end
+  if bytes.len > 0
+    return bytes.as_slice.to_string
+  end
+  nil
+end
+
+def inspect_hlc_symbols_for_file(repo_root: String, abs_file: String) -> Array[HlcSymEntry]
+  out = Array[HlcSymEntry].new()
+  hlc_bin = proc.look_path("hlc")
+  if hlc_bin == nil
+    return out
+  end
+
+  argv = Array[String].new()
+  argv.push("--mcp")
+  argv.push("--mcp-root")
+  argv.push(repo_root)
+
+  sp_res = proc.spawn_piped(hlc_bin, argv)
+  child = match sp_res
+  when .ok(c)
+    c
+  when .err(_)
+    return out
+  end
+
+  init_p = Array[json.JsonField].new()
+  init_p.push(json.JsonField.new("protocolVersion", json.j_str("2025-03-26")))
+  _ = child.stdin.write_str(mcp_req_line(1, "initialize", json.j_obj(init_p)))
+
+  args_f = Array[json.JsonField].new()
+  args_f.push(json.JsonField.new("path", json.j_str(abs_file)))
+  call_f = Array[json.JsonField].new()
+  call_f.push(json.JsonField.new("name", json.j_str("hl_inspect_symbols")))
+  call_f.push(json.JsonField.new("arguments", json.j_obj(args_f)))
+  _ = child.stdin.write_str(mcp_req_line(2, "tools/call", json.j_obj(call_f)))
+  child.stdin.close()
+
+  # Read responses (id 1 and id 2)
+  _ = read_json_line_from_fd(child.stdout)
+  resp2 = read_json_line_from_fd(child.stdout)
+  child.stdout.close()
+  child.stderr.close()
+  _ = child.wait()
+
+  if resp2 == nil
+    return out
+  end
+  parsed = json.parse(resp2)
+  root_v = match parsed
+  when .ok(v)
+    v
+  when .err(_)
+    return out
+  end
+
+  res_v = json.obj_get(root_v, "result")
+  if res_v == nil
+    return out
+  end
+  content_v = json.obj_get(res_v, "content")
+  if content_v == nil
+    return out
+  end
+  carr = json.as_arr(content_v)
+  if carr == nil or carr.len == 0
+    return out
+  end
+  txt = json.obj_get_str(carr[0], "text")
+  if txt == nil
+    return out
+  end
+  inner_res = json.parse(txt)
+  inner_v = match inner_res
+  when .ok(v)
+    v
+  when .err(_)
+    return out
+  end
+  syms_v = json.obj_get(inner_v, "symbols")
+  if syms_v == nil
+    return out
+  end
+  sarr = json.as_arr(syms_v)
+  if sarr == nil
+    return out
+  end
+  i: Usize = 0
+  while i < sarr.len
+    item = sarr[i]
+    nm = json.obj_get_str(item, "name") ?? ""
+    kd = json.obj_get_str(item, "kind") ?? ""
+    ng = json.obj_get_bool(item, "is_nogc") ?? false
+    ex = json.obj_get_bool(item, "is_export") ?? false
+    exn = json.obj_get_str(item, "export_name") ?? ""
+    if nm.len > 0
+      out.push(HlcSymEntry.new(nm, kd, ng, ex, exn))
+    end
+    i += 1
+  end
+  out
+end
+
+def apply_hlc_enrichment(pf: ParsedFile, hlc_syms: Array[HlcSymEntry]) -> I64
+  if hlc_syms.len == 0
+    return 0
+  end
+  enriched: I64 = 0
+  ni: Usize = 0
+  while ni < pf.nodes.len
+    nd = pf.nodes[ni]
+    if nd.kind == "fn" or nd.kind == "method"
+      si: Usize = 0
+      while si < hlc_syms.len
+        hs = hlc_syms[si]
+        if hs.name == nd.name
+          changed = false
+          if hs.is_nogc and !nd.is_nogc
+            nd.is_nogc = true
+            changed = true
+          end
+          if hs.is_export and !nd.is_export
+            nd.is_export = true
+            changed = true
+          end
+          if hs.export_name.len > 0 and nd.doc.len == 0
+            nd.doc = "export=#{hs.export_name}"
+            changed = true
+          end
+          if changed
+            enriched += 1
+          end
+          break
+        end
+        si += 1
+      end
+    end
+    ni += 1
+  end
+  enriched
+end

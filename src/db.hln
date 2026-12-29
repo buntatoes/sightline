@@ -1,0 +1,158 @@
+# SQLite WAL + FTS5 persistent graph store via hl_sqlite.
+
+import "hl_sqlite" as sqlite
+import "std/fs" as fs
+import "std/path" as path
+import "std/result"
+
+def schema_v1_sql() -> String
+  "CREATE TABLE IF NOT EXISTS repos (" + \
+  "id INTEGER PRIMARY KEY AUTOINCREMENT, " + \
+  "name TEXT NOT NULL UNIQUE, " + \
+  "root TEXT NOT NULL, " + \
+  "last_sync_ns INTEGER NOT NULL DEFAULT 0" + \
+  ");" + \
+  "CREATE TABLE IF NOT EXISTS files (" + \
+  "id INTEGER PRIMARY KEY AUTOINCREMENT, " + \
+  "repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, " + \
+  "rel_path TEXT NOT NULL, " + \
+  "abs_path TEXT NOT NULL, " + \
+  "lang TEXT NOT NULL, " + \
+  "sha256 TEXT NOT NULL, " + \
+  "mtime_ns INTEGER NOT NULL, " + \
+  "size_bytes INTEGER NOT NULL, " + \
+  "is_test INTEGER NOT NULL DEFAULT 0, " + \
+  "UNIQUE(repo_id, rel_path)" + \
+  ");" + \
+  "CREATE TABLE IF NOT EXISTS nodes (" + \
+  "id INTEGER PRIMARY KEY AUTOINCREMENT, " + \
+  "repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, " + \
+  "file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, " + \
+  "qual_name TEXT NOT NULL, " + \
+  "name TEXT NOT NULL, " + \
+  "kind TEXT NOT NULL, " + \
+  "lang TEXT NOT NULL, " + \
+  "rel_path TEXT NOT NULL, " + \
+  "line_start INTEGER NOT NULL, " + \
+  "line_end INTEGER NOT NULL, " + \
+  "signature TEXT NOT NULL DEFAULT '', " + \
+  "doc TEXT NOT NULL DEFAULT '', " + \
+  "is_public INTEGER NOT NULL DEFAULT 1, " + \
+  "is_nogc INTEGER NOT NULL DEFAULT 0, " + \
+  "is_export INTEGER NOT NULL DEFAULT 0, " + \
+  "parent_qual TEXT NOT NULL DEFAULT ''" + \
+  ");" + \
+  "CREATE TABLE IF NOT EXISTS edges (" + \
+  "id INTEGER PRIMARY KEY AUTOINCREMENT, " + \
+  "src_node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, " + \
+  "dst_node_id INTEGER REFERENCES nodes(id) ON DELETE SET NULL, " + \
+  "dst_name TEXT NOT NULL, " + \
+  "dst_hint TEXT NOT NULL DEFAULT '', " + \
+  "kind TEXT NOT NULL, " + \
+  "line INTEGER NOT NULL DEFAULT 0, " + \
+  "resolved INTEGER NOT NULL DEFAULT 0" + \
+  ");" + \
+  "CREATE TABLE IF NOT EXISTS file_imports (" + \
+  "id INTEGER PRIMARY KEY AUTOINCREMENT, " + \
+  "file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, " + \
+  "repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, " + \
+  "alias TEXT NOT NULL DEFAULT '', " + \
+  "target_spec TEXT NOT NULL, " + \
+  "line INTEGER NOT NULL DEFAULT 0" + \
+  ");" + \
+  "CREATE INDEX IF NOT EXISTS idx_files_repo ON files(repo_id);" + \
+  "CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_id);" + \
+  "CREATE INDEX IF NOT EXISTS idx_nodes_repo_name ON nodes(repo_id, name);" + \
+  "CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);" + \
+  "CREATE INDEX IF NOT EXISTS idx_nodes_qual ON nodes(qual_name);" + \
+  "CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_node_id, kind);" + \
+  "CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_node_id, kind);" + \
+  "CREATE INDEX IF NOT EXISTS idx_edges_dst_name ON edges(dst_name);" + \
+  "CREATE INDEX IF NOT EXISTS idx_imports_file ON file_imports(file_id);" + \
+  "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(" + \
+  "name, qual_name, signature, rel_path, kind, " + \
+  "content='nodes', content_rowid='id', tokenize='unicode61 tokenchars _'" + \
+  ");" + \
+  "CREATE TRIGGER IF NOT EXISTS nodes_ai AFTER INSERT ON nodes BEGIN " + \
+  "INSERT INTO nodes_fts(rowid, name, qual_name, signature, rel_path, kind) " + \
+  "VALUES (new.id, new.name, new.qual_name, new.signature, new.rel_path, new.kind); " + \
+  "END;" + \
+  "CREATE TRIGGER IF NOT EXISTS nodes_ad AFTER DELETE ON nodes BEGIN " + \
+  "INSERT INTO nodes_fts(nodes_fts, rowid, name, qual_name, signature, rel_path, kind) " + \
+  "VALUES ('delete', old.id, old.name, old.qual_name, old.signature, old.rel_path, old.kind); " + \
+  "END;" + \
+  "CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE ON nodes BEGIN " + \
+  "INSERT INTO nodes_fts(nodes_fts, rowid, name, qual_name, signature, rel_path, kind) " + \
+  "VALUES ('delete', old.id, old.name, old.qual_name, old.signature, old.rel_path, old.kind); " + \
+  "INSERT INTO nodes_fts(rowid, name, qual_name, signature, rel_path, kind) " + \
+  "VALUES (new.id, new.name, new.qual_name, new.signature, new.rel_path, new.kind); " + \
+  "END;"
+end
+
+def open_graph_db(db_path: String, read_only: Bool = false) -> Result[sqlite.SqliteDb, String]
+  if read_only
+    if !fs.is_file(db_path)
+      return Result[sqlite.SqliteDb, String].err("graph database not found: #{db_path} (run 'sightline sync' first)")
+    end
+    db = sqlite.open_readonly(db_path)?
+    match db.busy_timeout(5000)
+    when .err(e)
+      db.close()
+      return Result[sqlite.SqliteDb, String].err(e)
+    when .ok(_)
+    end
+    match db.enable_foreign_keys(true)
+    when .err(e)
+      db.close()
+      return Result[sqlite.SqliteDb, String].err(e)
+    when .ok(_)
+    end
+    return Result[sqlite.SqliteDb, String].ok(db)
+  end
+
+  parent = path.dirname(db_path)
+  if parent.len > 0 and parent != "."
+    _ = fs.mkdir_all(parent)
+  end
+  db = sqlite.open(db_path)?
+  match db.busy_timeout(5000)
+  when .err(e)
+    db.close()
+    return Result[sqlite.SqliteDb, String].err(e)
+  when .ok(_)
+  end
+  match db.enable_wal()
+  when .err(e)
+    db.close()
+    return Result[sqlite.SqliteDb, String].err(e)
+  when .ok(_)
+  end
+  match db.exec("PRAGMA synchronous = NORMAL;")
+  when .err(e)
+    db.close()
+    return Result[sqlite.SqliteDb, String].err(e)
+  when .ok(_)
+  end
+  match db.enable_foreign_keys(true)
+  when .err(e)
+    db.close()
+    return Result[sqlite.SqliteDb, String].err(e)
+  when .ok(_)
+  end
+
+  if !db.fts5_available()
+    db.close()
+    return Result[sqlite.SqliteDb, String].err("SQLite FTS5 extension is required but unavailable in libsqlite3")
+  end
+
+  migs = Array[sqlite.Migration].new()
+  migs.push(sqlite.Migration { version: 1, name: "sightline_v1_wal_fts5", sql: schema_v1_sql() })
+  match db.migrate(migs)
+  when .err(e)
+    db.close()
+    return Result[sqlite.SqliteDb, String].err(e)
+  when .ok(_)
+  end
+
+  Result[sqlite.SqliteDb, String].ok(db)
+end

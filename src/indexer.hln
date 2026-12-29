@@ -1,0 +1,318 @@
+# Incremental SHA-256 + mtime file indexer and graph updater.
+
+import "hl_sqlite" as sqlite
+import "std/fs" as fs
+import "std/map" as map
+import "std/result"
+import "std/time" as time
+import "census"
+import "db"
+import "extract_c"
+import "extract_h"
+import "extract_zig"
+import "hlc_syms"
+import "resolve"
+import "types"
+import "util"
+
+priv class ExistingFileRow
+  id: I64
+  rel_path: String
+  sha256: String
+  mtime_ns: I64
+  size_bytes: I64
+
+  def initialize(@id: I64, @rel_path: String, @sha256: String, @mtime_ns: I64, @size_bytes: I64)
+  end
+end
+
+priv def parse_source_file(repo_name: String, cf: CensusFile, src: String) -> ParsedFile
+  if cf.lang == "h"
+    return extract_h.extract_h_file(repo_name, cf.rel_path, src)
+  elsif cf.lang == "c" or cf.lang == "cpp"
+    return extract_c.extract_c_file(repo_name, cf.rel_path, cf.lang, src)
+  elsif cf.lang == "zig"
+    return extract_zig.extract_zig_file(repo_name, cf.rel_path, src)
+  end
+  ParsedFile.new()
+end
+
+priv def upsert_repo(db: sqlite.SqliteDb, name: String, abs_root: String, now_ns: I64) -> Result[I64, String]
+  sel = db.prepare("SELECT id FROM repos WHERE name = ?1;")?
+  defer sel.finalize()
+  _ = sel.bind_text(1, name)?
+  if sel.step()?
+    rid = sel.col_i64(0)
+    upd = db.prepare("UPDATE repos SET root = ?1, last_sync_ns = ?2 WHERE id = ?3;")?
+    defer upd.finalize()
+    _ = upd.bind_text(1, abs_root)?
+    _ = upd.bind_i64(2, now_ns)?
+    _ = upd.bind_i64(3, rid)?
+    _ = upd.step()?
+    return Result[I64, String].ok(rid)
+  end
+  ins = db.prepare("INSERT INTO repos (name, root, last_sync_ns) VALUES (?1, ?2, ?3);")?
+  defer ins.finalize()
+  _ = ins.bind_text(1, name)?
+  _ = ins.bind_text(2, abs_root)?
+  _ = ins.bind_i64(3, now_ns)?
+  _ = ins.step()?
+  Result[I64, String].ok(db.last_insert_rowid())
+end
+
+priv def bool_i64(b: Bool) -> I64
+  if b
+    return 1
+  end
+  0
+end
+
+def sync_config(cfg: SightlineConfig, config_dir: String, force: Bool, use_hlc_syms: Bool) -> Result[SyncStats, String]
+  t0 = time.monotonic_ms()
+  stats = SyncStats.new()
+
+  db_abs = util.abs_from_base(config_dir, cfg.db_path)
+  gdb = db.open_graph_db(db_abs, false)?
+  defer gdb.close()
+
+  _ = gdb.begin()?
+  sync_res = sync_inner(gdb, cfg, config_dir, force, use_hlc_syms, stats)
+  match sync_res
+  when .ok(_)
+    match gdb.commit()
+    when .ok(_)
+    when .err(ce)
+      _ = gdb.rollback()
+      return Result[SyncStats, String].err(ce)
+    end
+  when .err(e)
+    _ = gdb.rollback()
+    return Result[SyncStats, String].err(e)
+  end
+
+  stats.elapsed_ms = time.monotonic_ms() - t0
+  Result[SyncStats, String].ok(stats)
+end
+
+priv def sync_inner(
+  gdb: sqlite.SqliteDb,
+  cfg: SightlineConfig,
+  config_dir: String,
+  force: Bool,
+  use_hlc_syms: Bool,
+  stats: SyncStats
+) -> Result[Bool, String]
+  ins_file = gdb.prepare(
+    "INSERT INTO files (repo_id, rel_path, abs_path, lang, sha256, mtime_ns, size_bytes, is_test) " + \
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);"
+  )?
+  defer ins_file.finalize()
+
+  upd_file_stat = gdb.prepare("UPDATE files SET mtime_ns = ?1, size_bytes = ?2, abs_path = ?3 WHERE id = ?4;")?
+  defer upd_file_stat.finalize()
+
+  del_file = gdb.prepare("DELETE FROM files WHERE id = ?1;")?
+  defer del_file.finalize()
+
+  ins_node = gdb.prepare(
+    "INSERT INTO nodes (repo_id, file_id, qual_name, name, kind, lang, rel_path, line_start, line_end, signature, doc, is_public, is_nogc, is_export, parent_qual) " + \
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15);"
+  )?
+  defer ins_node.finalize()
+
+  ins_edge = gdb.prepare(
+    "INSERT INTO edges (src_node_id, dst_node_id, dst_name, dst_hint, kind, line, resolved) " + \
+    "VALUES (?1, NULL, ?2, ?3, ?4, ?5, 0);"
+  )?
+  defer ins_edge.finalize()
+
+  ins_imp = gdb.prepare(
+    "INSERT INTO file_imports (file_id, repo_id, alias, target_spec, line) VALUES (?1, ?2, ?3, ?4, ?5);"
+  )?
+  defer ins_imp.finalize()
+
+  now_ns = time.now_ns()
+  ri: Usize = 0
+  while ri < cfg.repos.len
+    spec = cfg.repos[ri]
+    cen = census.scan_repo_census(spec, config_dir, cfg.include_tests, cfg.max_file_bytes, cfg.ignores)?
+    rid = upsert_repo(gdb, cen.name, cen.root, now_ns)?
+    stats.repos_synced += 1
+
+    # Load existing files for this repo
+    existing = map.StrKeyMap[ExistingFileRow].new()
+    ex_list = Array[ExistingFileRow].new()
+    fst = gdb.prepare("SELECT id, rel_path, sha256, mtime_ns, size_bytes FROM files WHERE repo_id = ?1;")?
+    _ = fst.bind_i64(1, rid)?
+    while fst.step()?
+      row = ExistingFileRow.new(
+        fst.col_i64(0),
+        fst.col_text(1),
+        fst.col_text(2),
+        fst.col_i64(3),
+        fst.col_i64(4)
+      )
+      existing.set(row.rel_path, row)
+      ex_list.push(row)
+    end
+    fst.finalize()
+
+    seen_rel = map.StrIntMap.new()
+    fi: Usize = 0
+    while fi < cen.files.len
+      cf = cen.files[fi]
+      seen_rel.set(cf.rel_path, 1)
+      st = util.stat_file(cf.abs_path)
+      cur_mtime: I64 = 0
+      cur_size: I64 = cf.size_bytes
+      if st.ok
+        cur_mtime = st.mtime_ns
+        cur_size = st.size_bytes
+      end
+
+      prev = existing.get(cf.rel_path)
+      if !force and prev != nil and cur_mtime != 0 and prev.mtime_ns == cur_mtime and prev.size_bytes == cur_size
+        stats.files_unchanged += 1
+        fi += 1
+        next
+      end
+
+      src_opt = fs.read_file(cf.abs_path)
+      if src_opt == nil
+        fi += 1
+        next
+      end
+      src = src_opt
+      if util.is_likely_binary_str(src)
+        fi += 1
+        next
+      end
+
+      cur_hash = util.sha256_str(src)
+      if !force and prev != nil and prev.sha256 == cur_hash
+        _ = upd_file_stat.reset()
+        _ = upd_file_stat.clear_bindings()
+        _ = upd_file_stat.bind_i64(1, cur_mtime)?
+        _ = upd_file_stat.bind_i64(2, cur_size)?
+        _ = upd_file_stat.bind_text(3, cf.abs_path)?
+        _ = upd_file_stat.bind_i64(4, prev.id)?
+        _ = upd_file_stat.step()?
+        stats.files_unchanged += 1
+        fi += 1
+        next
+      end
+
+      # Remove stale file row (cascades nodes, FTS5, outbound edges)
+      if prev != nil
+        _ = del_file.reset()
+        _ = del_file.clear_bindings()
+        _ = del_file.bind_i64(1, prev.id)?
+        _ = del_file.step()?
+      end
+
+      # Insert new file row
+      _ = ins_file.reset()
+      _ = ins_file.clear_bindings()
+      _ = ins_file.bind_i64(1, rid)?
+      _ = ins_file.bind_text(2, cf.rel_path)?
+      _ = ins_file.bind_text(3, cf.abs_path)?
+      _ = ins_file.bind_text(4, cf.lang)?
+      _ = ins_file.bind_text(5, cur_hash)?
+      _ = ins_file.bind_i64(6, cur_mtime)?
+      _ = ins_file.bind_i64(7, cur_size)?
+      _ = ins_file.bind_i64(8, bool_i64(cf.is_test))?
+      _ = ins_file.step()?
+      fid = gdb.last_insert_rowid()
+
+      pf = parse_source_file(cen.name, cf, src)
+      if use_hlc_syms and cf.lang == "h"
+        hsyms = hlc_syms.inspect_hlc_symbols_for_file(cen.root, cf.abs_path)
+        stats.hlc_enriched += hlc_syms.apply_hlc_enrichment(pf, hsyms)
+      end
+
+      # Insert nodes and keep qual_name -> node_id map for edges
+      node_id_map = map.StrIntMap.new()
+      ni: Usize = 0
+      while ni < pf.nodes.len
+        nd = pf.nodes[ni]
+        _ = ins_node.reset()
+        _ = ins_node.clear_bindings()
+        _ = ins_node.bind_i64(1, rid)?
+        _ = ins_node.bind_i64(2, fid)?
+        _ = ins_node.bind_text(3, nd.qual_name)?
+        _ = ins_node.bind_text(4, nd.name)?
+        _ = ins_node.bind_text(5, nd.kind)?
+        _ = ins_node.bind_text(6, nd.lang)?
+        _ = ins_node.bind_text(7, nd.rel_path)?
+        _ = ins_node.bind_i64(8, nd.line_start.to_i64)?
+        _ = ins_node.bind_i64(9, nd.line_end.to_i64)?
+        _ = ins_node.bind_text(10, nd.signature)?
+        _ = ins_node.bind_text(11, nd.doc)?
+        _ = ins_node.bind_i64(12, bool_i64(nd.is_public))?
+        _ = ins_node.bind_i64(13, bool_i64(nd.is_nogc))?
+        _ = ins_node.bind_i64(14, bool_i64(nd.is_export))?
+        _ = ins_node.bind_text(15, nd.parent_qual)?
+        _ = ins_node.step()?
+        nid = gdb.last_insert_rowid()
+        node_id_map.set(nd.qual_name, nid)
+        stats.nodes_written += 1
+        ni += 1
+      end
+
+      # Insert file_imports
+      imi: Usize = 0
+      while imi < pf.imports.len
+        im = pf.imports[imi]
+        _ = ins_imp.reset()
+        _ = ins_imp.clear_bindings()
+        _ = ins_imp.bind_i64(1, fid)?
+        _ = ins_imp.bind_i64(2, rid)?
+        _ = ins_imp.bind_text(3, im.alias)?
+        _ = ins_imp.bind_text(4, im.target_spec)?
+        _ = ins_imp.bind_i64(5, im.line.to_i64)?
+        _ = ins_imp.step()?
+        imi += 1
+      end
+
+      # Insert raw edges
+      ei: Usize = 0
+      while ei < pf.edges.len
+        ed = pf.edges[ei]
+        src_nid = node_id_map.get(ed.src_qual)
+        if src_nid != nil
+          _ = ins_edge.reset()
+          _ = ins_edge.clear_bindings()
+          _ = ins_edge.bind_i64(1, src_nid)?
+          _ = ins_edge.bind_text(2, ed.dst_name)?
+          _ = ins_edge.bind_text(3, ed.dst_hint)?
+          _ = ins_edge.bind_text(4, ed.kind)?
+          _ = ins_edge.bind_i64(5, ed.line.to_i64)?
+          _ = ins_edge.step()?
+          stats.edges_written += 1
+        end
+        ei += 1
+      end
+
+      stats.files_indexed += 1
+      fi += 1
+    end
+
+    # Prune deleted files
+    di: Usize = 0
+    while di < ex_list.len
+      if !seen_rel.has(ex_list[di].rel_path)
+        _ = del_file.reset()
+        _ = del_file.clear_bindings()
+        _ = del_file.bind_i64(1, ex_list[di].id)?
+        _ = del_file.step()?
+        stats.files_removed += 1
+      end
+      di += 1
+    end
+
+    ri += 1
+  end
+
+  stats.edges_resolved = resolve.resolve_graph(gdb)?
+  Result[Bool, String].ok(true)
+end

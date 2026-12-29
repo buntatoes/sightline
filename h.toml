@@ -1,0 +1,11 @@
+[package]
+name = "sightline"
+version = "0.1.0"
+license = "GPL-3.0-only"
+
+[build]
+entry = "src/main.hln"
+opt = 2
+
+[dependencies]
+hl_sqlite = "../hllibs/hl_sqlite"

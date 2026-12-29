@@ -1,0 +1,280 @@
+# Shared comment/string-stripping tokenizer for H, C/C++, and Zig.
+
+import "util"
+
+const tk_ident: I32 = 1
+const tk_str: I32 = 2
+const tk_num: I32 = 3
+const tk_punct: I32 = 4
+const tk_newline: I32 = 5
+
+class Tok
+  kind: I32
+  text: String
+  line: I32
+
+  def initialize(@kind: I32, @text: String, @line: I32)
+  end
+end
+
+priv def lex_push_str(src: String, start: Usize, stop: Usize, line: I32, out: Array[Tok]) -> Void
+  if stop >= start
+    out.push(Tok.new(tk_str, src.slice(start, stop).to_string, line))
+  end
+end
+
+priv def is_oct_or_hex_or_digit(b: U8) -> Bool
+  (b >= '0' and b <= '9') or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_' or b == '.'
+end
+
+def tokenize_source(src: String, lang: String) -> Array[Tok]
+  out = Array[Tok].new()
+  n = src.len
+  i: Usize = 0
+  line: I32 = 1
+  is_h = (lang == "h")
+  is_zig = (lang == "zig")
+  is_cpp = (lang == "cpp")
+  is_c_like = (lang == "c" or is_cpp)
+
+  # Stack of brace depths for H string interpolations (#{ ... })
+  interp_stack = Array[I32].new()
+
+  while i < n
+    c = src[i]
+
+    if c == '\n'
+      out.push(Tok.new(tk_newline, "\n", line))
+      line += 1
+      i += 1
+      next
+    end
+
+    if c == ' ' or c == '\t' or c == '\r'
+      i += 1
+      next
+    end
+
+    # Comments
+    if is_h and c == '#'
+      # Check if inside string interpolation? Outside strings '#' starts comment in H.
+      while i < n and src[i] != '\n'
+        i += 1
+      end
+      next
+    end
+
+    if (is_c_like or is_zig) and c == '/' and i + 1 < n and src[i + 1] == '/'
+      i += 2
+      while i < n and src[i] != '\n'
+        i += 1
+      end
+      next
+    end
+
+    if is_c_like and c == '/' and i + 1 < n and src[i + 1] == '*'
+      i += 2
+      while i < n
+        if src[i] == '\n'
+          line += 1
+          i += 1
+        elsif src[i] == '*' and i + 1 < n and src[i + 1] == '/'
+          i += 2
+          break
+        else
+          i += 1
+        end
+      end
+      next
+    end
+
+    # Zig multiline string literal: \\ ... \n
+    if is_zig and c == '\\' and i + 1 < n and src[i + 1] == '\\'
+      s_line = line
+      i += 2
+      start = i
+      while i < n and src[i] != '\n'
+        i += 1
+      end
+      lex_push_str(src, start, i, s_line, out)
+      next
+    end
+
+    # C++ raw string literal R"delim(...)delim"
+    if is_cpp and c == 'R' and i + 1 < n and src[i + 1] == '"'
+      s_line = line
+      j = i + 2
+      while j < n and src[j] != '(' and src[j] != '\n' and (j - (i + 2)) <= 32
+        j += 1
+      end
+      if j < n and src[j] == '('
+        delim = src.slice(i + 2, j).to_string
+        k = j + 1
+        found = false
+        while k < n
+          if src[k] == '\n'
+            line += 1
+          elsif src[k] == ')'
+            if k + 1 + delim.len < n and src.slice(k + 1, k + 1 + delim.len).to_string == delim and src[k + 1 + delim.len] == '"'
+              lex_push_str(src, j + 1, k, s_line, out)
+              i = k + 2 + delim.len
+              found = true
+              break
+            end
+          end
+          k += 1
+        end
+        if found
+          next
+        end
+      end
+    end
+
+    # Double-quoted string literal
+    if c == '"'
+      s_line = line
+      i += 1
+      start = i
+      closed = false
+      while i < n
+        sc = src[i]
+        if sc == '\\'
+          i += 2
+          next
+        elsif sc == '\n'
+          line += 1
+          i += 1
+          next
+        elsif is_h and sc == '#' and i + 1 < n and src[i + 1] == '{'
+          lex_push_str(src, start, i, s_line, out)
+          i += 2
+          interp_stack.push(1)
+          closed = true
+          break
+        elsif sc == '"'
+          lex_push_str(src, start, i, s_line, out)
+          i += 1
+          closed = true
+          break
+        end
+        i += 1
+      end
+      if !closed
+        lex_push_str(src, start, n, s_line, out)
+      end
+      next
+    end
+
+    # Single-quoted character literal
+    if c == 39
+      c_line = line
+      i += 1
+      while i < n
+        cc = src[i]
+        if cc == '\\'
+          i += 2
+          next
+        elsif cc == '\n'
+          line += 1
+          i += 1
+          break
+        elsif cc == 39
+          i += 1
+          break
+        end
+        i += 1
+      end
+      out.push(Tok.new(tk_num, "0", c_line))
+      next
+    end
+
+    # Resume H string after interpolation closing brace '}'
+    if is_h and interp_stack.len > 0
+      if c == '{'
+        interp_stack[interp_stack.len - 1] = interp_stack[interp_stack.len - 1] + 1
+        out.push(Tok.new(tk_punct, "{", line))
+        i += 1
+        next
+      elsif c == '}'
+        top = interp_stack[interp_stack.len - 1] - 1
+        if top == 0
+          _ = interp_stack.pop()
+          s_line = line
+          i += 1
+          start = i
+          closed = false
+          while i < n
+            sc = src[i]
+            if sc == '\\'
+              i += 2
+              next
+            elsif sc == '\n'
+              line += 1
+              i += 1
+              next
+            elsif sc == '#' and i + 1 < n and src[i + 1] == '{'
+              lex_push_str(src, start, i, s_line, out)
+              i += 2
+              interp_stack.push(1)
+              closed = true
+              break
+            elsif sc == '"'
+              lex_push_str(src, start, i, s_line, out)
+              i += 1
+              closed = true
+              break
+            end
+            i += 1
+          end
+          if !closed
+            lex_push_str(src, start, n, s_line, out)
+          end
+          next
+        else
+          interp_stack[interp_stack.len - 1] = top
+          out.push(Tok.new(tk_punct, "}", line))
+          i += 1
+          next
+        end
+      end
+    end
+
+    # Identifiers
+    if util.is_ident_start(c)
+      start = i
+      i += 1
+      while i < n and util.is_ident_cont(src[i])
+        i += 1
+      end
+      out.push(Tok.new(tk_ident, src.slice(start, i).to_string, line))
+      next
+    end
+
+    # Numbers
+    if c >= '0' and c <= '9'
+      start = i
+      i += 1
+      while i < n and is_oct_or_hex_or_digit(src[i])
+        i += 1
+      end
+      out.push(Tok.new(tk_num, src.slice(start, i).to_string, line))
+      next
+    end
+
+    # Two-char punctuation
+    if i + 1 < n
+      c2 = src[i + 1]
+      if (c == '-' and c2 == '>') or (c == ':' and c2 == ':') or (c == '@' and c2 == '[')
+        out.push(Tok.new(tk_punct, src.slice(i, i + 2).to_string, line))
+        i += 2
+        next
+      end
+    end
+
+    # Single-char punctuation
+    out.push(Tok.new(tk_punct, src.slice(i, i + 1).to_string, line))
+    i += 1
+  end
+
+  out
+end

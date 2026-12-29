@@ -1,0 +1,5 @@
+import "cli"
+
+def main() -> I32
+  cli.run_cli()
+end

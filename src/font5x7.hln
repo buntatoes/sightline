@@ -1,0 +1,106 @@
+# Compact 5x7 monochrome ASCII bitmap font (ASCII 32..126) for PNG graph rendering.
+# Each glyph packs 7 rows x 5 bits (LSB = rightmost column of row, row 0 = top) into U64.
+
+priv def pack5x7(r0: U64, r1: U64, r2: U64, r3: U64, r4: U64, r5: U64, r6: U64) -> U64
+  (r0 & 31) | ((r1 & 31) << 5) | ((r2 & 31) << 10) | ((r3 & 31) << 15) | ((r4 & 31) << 20) | ((r5 & 31) << 25) | ((r6 & 31) << 30)
+end
+
+def glyph_bits(ch: U8) -> U64
+  c = ch.to_i32
+  if c == 32 return 0 end
+  if c == 33 return pack5x7(4, 4, 4, 4, 4, 0, 4) end      # !
+  if c == 34 return pack5x7(10, 10, 0, 0, 0, 0, 0) end    # "
+  if c == 35 return pack5x7(10, 10, 31, 10, 31, 10, 10) end # #
+  if c == 36 return pack5x7(4, 15, 20, 14, 5, 30, 4) end   # $
+  if c == 37 return pack5x7(24, 25, 2, 4, 8, 19, 3) end    # %
+  if c == 38 return pack5x7(12, 18, 20, 8, 21, 18, 13) end # &
+  if c == 39 return pack5x7(4, 4, 8, 0, 0, 0, 0) end       # '
+  if c == 40 return pack5x7(2, 4, 8, 8, 8, 4, 2) end       # (
+  if c == 41 return pack5x7(8, 4, 2, 2, 2, 4, 8) end       # )
+  if c == 42 return pack5x7(0, 4, 21, 14, 21, 4, 0) end    # *
+  if c == 43 return pack5x7(0, 4, 4, 31, 4, 4, 0) end      # +
+  if c == 44 return pack5x7(0, 0, 0, 0, 4, 4, 8) end       # ,
+  if c == 45 return pack5x7(0, 0, 0, 31, 0, 0, 0) end      # -
+  if c == 46 return pack5x7(0, 0, 0, 0, 0, 12, 12) end     # .
+  if c == 47 return pack5x7(1, 1, 2, 4, 8, 16, 16) end     # /
+  if c == 48 return pack5x7(14, 17, 19, 21, 25, 17, 14) end # 0
+  if c == 49 return pack5x7(4, 12, 4, 4, 4, 4, 14) end     # 1
+  if c == 50 return pack5x7(14, 17, 1, 6, 8, 16, 31) end    # 2
+  if c == 51 return pack5x7(31, 2, 4, 6, 1, 17, 14) end    # 3
+  if c == 52 return pack5x7(2, 6, 10, 18, 31, 2, 2) end    # 4
+  if c == 53 return pack5x7(31, 16, 30, 1, 1, 17, 14) end  # 5
+  if c == 54 return pack5x7(6, 8, 16, 30, 17, 17, 14) end  # 6
+  if c == 55 return pack5x7(31, 1, 2, 4, 8, 8, 8) end      # 7
+  if c == 56 return pack5x7(14, 17, 17, 14, 17, 17, 14) end # 8
+  if c == 57 return pack5x7(14, 17, 17, 15, 1, 2, 12) end  # 9
+  if c == 58 return pack5x7(0, 12, 12, 0, 12, 12, 0) end   # :
+  if c == 59 return pack5x7(0, 12, 12, 0, 4, 4, 8) end     # ;
+  if c == 60 return pack5x7(2, 4, 8, 16, 8, 4, 2) end      # <
+  if c == 61 return pack5x7(0, 0, 31, 0, 31, 0, 0) end     # =
+  if c == 62 return pack5x7(8, 4, 2, 1, 2, 4, 8) end       # >
+  if c == 63 return pack5x7(14, 17, 1, 2, 4, 0, 4) end     # ?
+  if c == 64 return pack5x7(14, 17, 23, 21, 23, 16, 14) end # @
+  if c == 65 return pack5x7(14, 17, 17, 31, 17, 17, 17) end # A
+  if c == 66 return pack5x7(30, 17, 17, 30, 17, 17, 30) end # B
+  if c == 67 return pack5x7(14, 17, 16, 16, 16, 17, 14) end # C
+  if c == 68 return pack5x7(28, 18, 17, 17, 17, 18, 28) end # D
+  if c == 69 return pack5x7(31, 16, 16, 30, 16, 16, 31) end # E
+  if c == 70 return pack5x7(31, 16, 16, 30, 16, 16, 16) end # F
+  if c == 71 return pack5x7(14, 17, 16, 23, 17, 17, 15) end # G
+  if c == 72 return pack5x7(17, 17, 17, 31, 17, 17, 17) end # H
+  if c == 73 return pack5x7(14, 4, 4, 4, 4, 4, 14) end      # I
+  if c == 74 return pack5x7(7, 2, 2, 2, 2, 18, 12) end      # J
+  if c == 75 return pack5x7(17, 18, 20, 24, 20, 18, 17) end # K
+  if c == 76 return pack5x7(16, 16, 16, 16, 16, 16, 31) end # L
+  if c == 77 return pack5x7(17, 27, 21, 21, 17, 17, 17) end # M
+  if c == 78 return pack5x7(17, 25, 21, 19, 17, 17, 17) end # N
+  if c == 79 return pack5x7(14, 17, 17, 17, 17, 17, 14) end # O
+  if c == 80 return pack5x7(30, 17, 17, 30, 16, 16, 16) end # P
+  if c == 81 return pack5x7(14, 17, 17, 17, 21, 18, 13) end # Q
+  if c == 82 return pack5x7(30, 17, 17, 30, 20, 18, 17) end # R
+  if c == 83 return pack5x7(15, 16, 16, 14, 1, 1, 30) end   # S
+  if c == 84 return pack5x7(31, 4, 4, 4, 4, 4, 4) end       # T
+  if c == 85 return pack5x7(17, 17, 17, 17, 17, 17, 14) end # U
+  if c == 86 return pack5x7(17, 17, 17, 17, 17, 10, 4) end  # V
+  if c == 87 return pack5x7(17, 17, 17, 21, 21, 27, 17) end # W
+  if c == 88 return pack5x7(17, 17, 10, 4, 10, 17, 17) end  # X
+  if c == 89 return pack5x7(17, 17, 10, 4, 4, 4, 4) end     # Y
+  if c == 90 return pack5x7(31, 1, 2, 4, 8, 16, 31) end     # Z
+  if c == 91 return pack5x7(14, 8, 8, 8, 8, 8, 14) end      # [
+  if c == 92 return pack5x7(16, 16, 8, 4, 2, 1, 1) end      # backslash
+  if c == 93 return pack5x7(14, 2, 2, 2, 2, 2, 14) end      # ]
+  if c == 94 return pack5x7(4, 10, 17, 0, 0, 0, 0) end      # ^
+  if c == 95 return pack5x7(0, 0, 0, 0, 0, 0, 31) end      # _
+  if c == 96 return pack5x7(8, 4, 2, 0, 0, 0, 0) end       # `
+  if c == 97 return pack5x7(0, 0, 14, 1, 15, 17, 15) end    # a
+  if c == 98 return pack5x7(16, 16, 22, 25, 17, 17, 30) end # b
+  if c == 99 return pack5x7(0, 0, 14, 17, 16, 17, 14) end   # c
+  if c == 100 return pack5x7(1, 1, 13, 19, 17, 17, 15) end  # d
+  if c == 101 return pack5x7(0, 0, 14, 17, 31, 16, 14) end  # e
+  if c == 102 return pack5x7(6, 9, 8, 28, 8, 8, 8) end      # f
+  if c == 103 return pack5x7(0, 15, 17, 17, 15, 1, 14) end  # g
+  if c == 104 return pack5x7(16, 16, 22, 25, 17, 17, 17) end # h
+  if c == 105 return pack5x7(4, 0, 12, 4, 4, 4, 14) end     # i
+  if c == 106 return pack5x7(2, 0, 6, 2, 2, 18, 12) end     # j
+  if c == 107 return pack5x7(16, 16, 18, 20, 24, 20, 18) end # k
+  if c == 108 return pack5x7(12, 4, 4, 4, 4, 4, 14) end     # l
+  if c == 109 return pack5x7(0, 0, 26, 21, 21, 17, 17) end  # m
+  if c == 110 return pack5x7(0, 0, 22, 25, 17, 17, 17) end  # n
+  if c == 111 return pack5x7(0, 0, 14, 17, 17, 17, 14) end  # o
+  if c == 112 return pack5x7(0, 0, 30, 17, 30, 16, 16) end  # p
+  if c == 113 return pack5x7(0, 0, 13, 19, 15, 1, 1) end    # q
+  if c == 114 return pack5x7(0, 0, 22, 25, 16, 16, 16) end  # r
+  if c == 115 return pack5x7(0, 0, 15, 16, 14, 1, 30) end   # s
+  if c == 116 return pack5x7(8, 8, 28, 8, 8, 9, 6) end      # t
+  if c == 117 return pack5x7(0, 0, 17, 17, 17, 19, 13) end  # u
+  if c == 118 return pack5x7(0, 0, 17, 17, 17, 10, 4) end   # v
+  if c == 119 return pack5x7(0, 0, 17, 17, 21, 21, 10) end  # w
+  if c == 120 return pack5x7(0, 0, 17, 10, 4, 10, 17) end   # x
+  if c == 121 return pack5x7(0, 0, 17, 17, 15, 1, 14) end   # y
+  if c == 122 return pack5x7(0, 0, 31, 2, 4, 8, 31) end     # z
+  if c == 123 return pack5x7(2, 4, 4, 8, 4, 4, 2) end       # {
+  if c == 124 return pack5x7(4, 4, 4, 4, 4, 4, 4) end       # |
+  if c == 125 return pack5x7(8, 4, 4, 2, 4, 4, 8) end       # }
+  if c == 126 return pack5x7(0, 8, 21, 2, 0, 0, 0) end      # ~
+  pack5x7(31, 17, 17, 17, 17, 17, 31)
+end

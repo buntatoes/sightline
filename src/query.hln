@@ -1,0 +1,996 @@
+# High-signal graph queries: FTS5 search, explore with snippets, callers/callees, transitive impact BFS, repos, and stats.
+
+import "hl_sqlite" as sqlite
+import "std/fs" as fs
+import "std/io" as io
+import "std/json" as json
+import "std/map" as map
+import "std/result"
+import "std/str" as str
+import "db"
+import "types"
+import "util"
+
+class ExploreResult
+  query: String
+  hits: Array[NodeHit]
+  callers: Array[EdgeHit]
+  callees: Array[EdgeHit]
+  blast: Array[BlastHit]
+
+  def initialize(@query: String)
+    @hits = Array[NodeHit].new()
+    @callers = Array[EdgeHit].new()
+    @callees = Array[EdgeHit].new()
+    @blast = Array[BlastHit].new()
+  end
+end
+
+class ImpactResult
+  target: String
+  seeds: Array[NodeHit]
+  hits: Array[BlastHit]
+
+  def initialize(@target: String)
+    @seeds = Array[NodeHit].new()
+    @hits = Array[BlastHit].new()
+  end
+end
+
+def build_fts_match_expr(raw: String) -> String
+  toks = Array[String].new()
+  cur = Array[U8].new()
+  i: Usize = 0
+  while i < raw.len
+    c = raw[i]
+    if util.is_ident_cont(c)
+      cur.push(c)
+    else
+      if cur.len > 0
+        toks.push(cur.as_slice.to_string)
+        cur = Array[U8].new()
+      end
+    end
+    i += 1
+  end
+  if cur.len > 0
+    toks.push(cur.as_slice.to_string)
+  end
+  if toks.len == 0
+    return ""
+  end
+  parts = Array[String].new()
+  ti: Usize = 0
+  while ti < toks.len
+    parts.push("\"" + toks[ti] + "\"*")
+    ti += 1
+  end
+  str.join(parts, " ")
+end
+
+priv def read_node_hit_from_stmt(st: sqlite.SqliteStmt, has_score: Bool) -> NodeHit
+  h = NodeHit.new()
+  h.id = st.col_i64(0)
+  h.repo_id = st.col_i64(1)
+  h.repo_name = st.col_text(2)
+  h.repo_root = st.col_text(3)
+  h.file_id = st.col_i64(4)
+  h.qual_name = st.col_text(5)
+  h.name = st.col_text(6)
+  h.kind = st.col_text(7)
+  h.lang = st.col_text(8)
+  h.rel_path = st.col_text(9)
+  h.abs_path = st.col_text(10)
+  h.line_start = st.col_i64(11).to_i32
+  h.line_end = st.col_i64(12).to_i32
+  h.signature = st.col_text(13)
+  h.doc = st.col_text(14)
+  h.is_public = st.col_bool(15)
+  h.is_nogc = st.col_bool(16)
+  h.is_export = st.col_bool(17)
+  h.parent_qual = st.col_text(18)
+  if has_score
+    h.score = st.col_f64(19)
+  end
+  h
+end
+
+priv def populate_snippets(hits: Array[NodeHit]) -> Void
+  file_cache = map.StrMap.new()
+  i: Usize = 0
+  while i < hits.len
+    h = hits[i]
+    if h.abs_path.len > 0 and h.line_start > 0
+      src_opt = file_cache.get(h.abs_path)
+      src = ""
+      if src_opt != nil
+        src = src_opt
+      else
+        r_opt = fs.read_file(h.abs_path)
+        if r_opt != nil
+          src = r_opt
+          file_cache.set(h.abs_path, src)
+        end
+      end
+      if src.len > 0
+        offs = util.compute_line_offsets(src)
+        le = h.line_end
+        if h.kind == "file" and le > h.line_start + 24
+          le = h.line_start + 24
+        end
+        h.snippet = util.extract_snippet(src, offs, h.line_start, le, 32)
+      end
+    end
+    i += 1
+  end
+end
+
+def search_nodes(
+  gdb: sqlite.SqliteDb,
+  raw_query: String,
+  repo_filter: String = "",
+  kind_filter: String = "",
+  limit: I64 = 15,
+  with_snippets: Bool = false
+) -> Result[Array[NodeHit], String]
+  q = str.trim(raw_query)
+  if q.len == 0
+    return Result[Array[NodeHit], String].ok(Array[NodeHit].new())
+  end
+  lim = limit
+  if lim <= 0
+    lim = 15
+  end
+  if lim > 200
+    lim = 200
+  end
+
+  out = Array[NodeHit].new()
+  fts_q = build_fts_match_expr(q)
+  if fts_q.len > 0
+    st = gdb.prepare(
+      "SELECT n.id, n.repo_id, r.name, r.root, n.file_id, n.qual_name, n.name, n.kind, n.lang, " + \
+      "n.rel_path, f.abs_path, n.line_start, n.line_end, n.signature, n.doc, " + \
+      "n.is_public, n.is_nogc, n.is_export, n.parent_qual, " + \
+      "(CASE WHEN n.name = ?4 THEN -1000.0 WHEN n.qual_name = ?4 THEN -950.0 WHEN n.name LIKE ?5 THEN -200.0 ELSE 0.0 END) + bm25(nodes_fts, 12.0, 6.0, 2.0, 1.5, 0.5) AS sc " + \
+      "FROM nodes_fts " + \
+      "JOIN nodes n ON n.id = nodes_fts.rowid " + \
+      "JOIN files f ON f.id = n.file_id " + \
+      "JOIN repos r ON r.id = n.repo_id " + \
+      "WHERE nodes_fts MATCH ?1 " + \
+      "AND (?2 = '' OR r.name = ?2) " + \
+      "AND (?3 = '' OR n.kind = ?3) " + \
+      "ORDER BY sc ASC, n.is_public DESC, n.id ASC " + \
+      "LIMIT ?6;"
+    )?
+    defer st.finalize()
+    _ = st.bind_text(1, fts_q)?
+    _ = st.bind_text(2, repo_filter)?
+    _ = st.bind_text(3, kind_filter)?
+    _ = st.bind_text(4, q)?
+    _ = st.bind_text(5, q + "%")?
+    _ = st.bind_i64(6, lim)?
+    while st.step()?
+      out.push(read_node_hit_from_stmt(st, true))
+    end
+  end
+
+  # Substring fallback if FTS5 yielded no hits (e.g. mid-identifier query)
+  if out.len == 0
+    like_pat = "%" + q + "%"
+    st2 = gdb.prepare(
+      "SELECT n.id, n.repo_id, r.name, r.root, n.file_id, n.qual_name, n.name, n.kind, n.lang, " + \
+      "n.rel_path, f.abs_path, n.line_start, n.line_end, n.signature, n.doc, " + \
+      "n.is_public, n.is_nogc, n.is_export, n.parent_qual, " + \
+      "(CASE WHEN n.name = ?1 THEN -1000.0 WHEN n.qual_name = ?1 THEN -950.0 WHEN n.name LIKE ?2 THEN -200.0 ELSE -10.0 END) AS sc " + \
+      "FROM nodes n " + \
+      "JOIN files f ON f.id = n.file_id " + \
+      "JOIN repos r ON r.id = n.repo_id " + \
+      "WHERE (n.name LIKE ?2 OR n.qual_name LIKE ?2 OR n.rel_path LIKE ?2) " + \
+      "AND (?3 = '' OR r.name = ?3) " + \
+      "AND (?4 = '' OR n.kind = ?4) " + \
+      "ORDER BY sc ASC, n.id ASC " + \
+      "LIMIT ?5;"
+    )?
+    defer st2.finalize()
+    _ = st2.bind_text(1, q)?
+    _ = st2.bind_text(2, like_pat)?
+    _ = st2.bind_text(3, repo_filter)?
+    _ = st2.bind_text(4, kind_filter)?
+    _ = st2.bind_i64(5, lim)?
+    while st2.step()?
+      out.push(read_node_hit_from_stmt(st2, true))
+    end
+  end
+
+  if with_snippets and out.len > 0
+    populate_snippets(out)
+  end
+  Result[Array[NodeHit], String].ok(out)
+end
+
+def get_direct_callers(
+  gdb: sqlite.SqliteDb,
+  dst_node_id: I64,
+  repo_filter: String = "",
+  limit: I64 = 50
+) -> Result[Array[EdgeHit], String]
+  out = Array[EdgeHit].new()
+  st = gdb.prepare(
+    "SELECT e.id, s.id, sr.name, s.rel_path, s.qual_name, s.name, s.kind, e.kind, e.line, e.dst_hint " + \
+    "FROM edges e " + \
+    "JOIN nodes s ON s.id = e.src_node_id " + \
+    "JOIN repos sr ON sr.id = s.repo_id " + \
+    "WHERE e.dst_node_id = ?1 AND e.kind != 'contains' " + \
+    "AND (?2 = '' OR sr.name = ?2) " + \
+    "ORDER BY sr.name ASC, s.rel_path ASC, e.line ASC " + \
+    "LIMIT ?3;"
+  )?
+  defer st.finalize()
+  _ = st.bind_i64(1, dst_node_id)?
+  _ = st.bind_text(2, repo_filter)?
+  _ = st.bind_i64(3, limit)?
+  while st.step()?
+    eh = EdgeHit.new()
+    eh.edge_id = st.col_i64(0)
+    eh.node_id = st.col_i64(1)
+    eh.repo_name = st.col_text(2)
+    eh.rel_path = st.col_text(3)
+    eh.qual_name = st.col_text(4)
+    eh.name = st.col_text(5)
+    eh.kind = st.col_text(6)
+    eh.edge_kind = st.col_text(7)
+    eh.line = st.col_i64(8).to_i32
+    eh.resolved = true
+    eh.dst_hint = st.col_text(9)
+    out.push(eh)
+  end
+  Result[Array[EdgeHit], String].ok(out)
+end
+
+def get_direct_callees(
+  gdb: sqlite.SqliteDb,
+  src_node_id: I64,
+  limit: I64 = 60
+) -> Result[Array[EdgeHit], String]
+  out = Array[EdgeHit].new()
+  st = gdb.prepare(
+    "SELECT e.id, COALESCE(d.id, 0), COALESCE(dr.name, ''), COALESCE(d.rel_path, ''), " + \
+    "COALESCE(d.qual_name, e.dst_name), COALESCE(d.name, e.dst_name), COALESCE(d.kind, ''), " + \
+    "e.kind, e.line, e.resolved, e.dst_hint " + \
+    "FROM edges e " + \
+    "LEFT JOIN nodes d ON d.id = e.dst_node_id " + \
+    "LEFT JOIN repos dr ON dr.id = d.repo_id " + \
+    "WHERE e.src_node_id = ?1 AND e.kind != 'contains' " + \
+    "ORDER BY e.line ASC, e.id ASC " + \
+    "LIMIT ?2;"
+  )?
+  defer st.finalize()
+  _ = st.bind_i64(1, src_node_id)?
+  _ = st.bind_i64(2, limit)?
+  while st.step()?
+    eh = EdgeHit.new()
+    eh.edge_id = st.col_i64(0)
+    eh.node_id = st.col_i64(1)
+    eh.repo_name = st.col_text(2)
+    eh.rel_path = st.col_text(3)
+    eh.qual_name = st.col_text(4)
+    eh.name = st.col_text(5)
+    eh.kind = st.col_text(6)
+    eh.edge_kind = st.col_text(7)
+    eh.line = st.col_i64(8).to_i32
+    eh.resolved = st.col_bool(9)
+    eh.dst_hint = st.col_text(10)
+    out.push(eh)
+  end
+  Result[Array[EdgeHit], String].ok(out)
+end
+
+def compute_blast_radius(
+  gdb: sqlite.SqliteDb,
+  seeds: Array[NodeHit],
+  max_hops: I32,
+  repo_filter: String = "",
+  limit: I64 = 200
+) -> Result[Array[BlastHit], String]
+  out = Array[BlastHit].new()
+  if seeds.len == 0 or max_hops <= 0
+    return Result[Array[BlastHit], String].ok(out)
+  end
+  hops_cap = max_hops
+  if hops_cap > 8
+    hops_cap = 8
+  end
+
+  visited = map.StrIntMap.new()
+  frontier = Array[I64].new()
+  frontier_quals = Array[String].new()
+  si: Usize = 0
+  while si < seeds.len
+    sid = seeds[si].id
+    visited.set("#{sid}", 1)
+    frontier.push(sid)
+    frontier_quals.push(seeds[si].qual_name)
+    si += 1
+  end
+
+  st = gdb.prepare(
+    "SELECT s.id, sr.name, s.rel_path, s.qual_name, s.name, s.kind, e.kind, s.line_start " + \
+    "FROM edges e " + \
+    "JOIN nodes s ON s.id = e.src_node_id " + \
+    "JOIN repos sr ON sr.id = s.repo_id " + \
+    "WHERE e.dst_node_id = ?1 AND e.kind != 'contains' " + \
+    "ORDER BY sr.name ASC, s.rel_path ASC, s.line_start ASC;"
+  )?
+  defer st.finalize()
+
+  hop: I32 = 1
+  while hop <= hops_cap and frontier.len > 0 and out.len.to_i64 < limit
+    next_f = Array[I64].new()
+    next_q = Array[String].new()
+    fi: Usize = 0
+    while fi < frontier.len and out.len.to_i64 < limit
+      cur_id = frontier[fi]
+      cur_qual = frontier_quals[fi]
+      if fi > 0 or hop > 1
+        _ = st.reset()?
+        _ = st.clear_bindings()?
+      end
+      _ = st.bind_i64(1, cur_id)?
+      while st.step()?
+        nid = st.col_i64(0)
+        nkey = "#{nid}"
+        if !visited.has(nkey)
+          visited.set(nkey, 1)
+          rname = st.col_text(1)
+          rpath = st.col_text(2)
+          qname = st.col_text(3)
+          sname = st.col_text(4)
+          skind = st.col_text(5)
+          ekind = st.col_text(6)
+          lstart = st.col_i64(7).to_i32
+          next_f.push(nid)
+          next_q.push(qname)
+          if repo_filter.len == 0 or rname == repo_filter
+            bh = BlastHit.new()
+            bh.hop = hop
+            bh.node_id = nid
+            bh.repo_name = rname
+            bh.rel_path = rpath
+            bh.qual_name = qname
+            bh.name = sname
+            bh.kind = skind
+            bh.edge_kind = ekind
+            bh.line_start = lstart
+            bh.via_qual = cur_qual
+            out.push(bh)
+            if out.len.to_i64 >= limit
+              break
+            end
+          end
+        end
+      end
+      fi += 1
+    end
+    frontier = next_f
+    frontier_quals = next_q
+    hop += 1
+  end
+
+  Result[Array[BlastHit], String].ok(out)
+end
+
+priv def merge_direct_callers_for_hits(
+  gdb: sqlite.SqliteDb,
+  hits: Array[NodeHit],
+  limit: I64
+) -> Result[Array[EdgeHit], String]
+  out = Array[EdgeHit].new()
+  if hits.len == 0
+    return Result[Array[EdgeHit], String].ok(out)
+  end
+  top = hits[0]
+  seen = map.StrIntMap.new()
+  hi: Usize = 0
+  while hi < hits.len and out.len.to_i64 < limit
+    h = hits[hi]
+    if h.name == top.name or hi == 0
+      chunk = get_direct_callers(gdb, h.id, "", limit)?
+      ci: Usize = 0
+      while ci < chunk.len and out.len.to_i64 < limit
+        e = chunk[ci]
+        ek = "#{e.qual_name}|#{e.edge_kind}|#{e.line}"
+        if seen.get(ek) == nil
+          seen.set(ek, 1)
+          out.push(e)
+        end
+        ci += 1
+      end
+    end
+    hi += 1
+  end
+  Result[Array[EdgeHit], String].ok(out)
+end
+
+priv def merge_direct_callees_for_hits(
+  gdb: sqlite.SqliteDb,
+  hits: Array[NodeHit],
+  limit: I64
+) -> Result[Array[EdgeHit], String]
+  out = Array[EdgeHit].new()
+  if hits.len == 0
+    return Result[Array[EdgeHit], String].ok(out)
+  end
+  top = hits[0]
+  seen = map.StrIntMap.new()
+  hi: Usize = 0
+  while hi < hits.len and out.len.to_i64 < limit
+    h = hits[hi]
+    if h.name == top.name or hi == 0
+      chunk = get_direct_callees(gdb, h.id, limit)?
+      ci: Usize = 0
+      while ci < chunk.len and out.len.to_i64 < limit
+        e = chunk[ci]
+        ek = "#{e.qual_name}|#{e.edge_kind}|#{e.line}"
+        if seen.get(ek) == nil
+          seen.set(ek, 1)
+          out.push(e)
+        end
+        ci += 1
+      end
+    end
+    hi += 1
+  end
+  Result[Array[EdgeHit], String].ok(out)
+end
+
+def explore_symbol(
+  gdb: sqlite.SqliteDb,
+  query: String,
+  hops: I32 = 2,
+  repo_filter: String = "",
+  with_snippets: Bool = true,
+  limit: I64 = 8
+) -> Result[ExploreResult, String]
+  res = ExploreResult.new(query)
+  res.hits = search_nodes(gdb, query, repo_filter, "", limit, with_snippets)?
+  if res.hits.len > 0
+    top = res.hits[0]
+    res.callers = merge_direct_callers_for_hits(gdb, res.hits, 40)?
+    res.callees = merge_direct_callees_for_hits(gdb, res.hits, 40)?
+    seeds = Array[NodeHit].new()
+    hi: Usize = 0
+    while hi < res.hits.len and seeds.len < 6
+      if res.hits[hi].name == top.name or hi == 0
+        seeds.push(res.hits[hi])
+      end
+      hi += 1
+    end
+    res.blast = compute_blast_radius(gdb, seeds, hops, "", 120)?
+  end
+  Result[ExploreResult, String].ok(res)
+end
+
+def impact_target(
+  gdb: sqlite.SqliteDb,
+  target: String,
+  hops: I32 = 4,
+  repo_filter: String = "",
+  limit: I64 = 250
+) -> Result[ImpactResult, String]
+  res = ImpactResult.new(target)
+  # 1. Check exact/suffix file match first
+  fst = gdb.prepare(
+    "SELECT n.id, n.repo_id, r.name, r.root, n.file_id, n.qual_name, n.name, n.kind, n.lang, " + \
+    "n.rel_path, f.abs_path, n.line_start, n.line_end, n.signature, n.doc, " + \
+    "n.is_public, n.is_nogc, n.is_export, n.parent_qual " + \
+    "FROM files f " + \
+    "JOIN repos r ON r.id = f.repo_id " + \
+    "JOIN nodes n ON n.file_id = f.id " + \
+    "WHERE (f.rel_path = ?1 OR f.rel_path LIKE ?2) " + \
+    "AND (?3 = '' OR r.name = ?3) " + \
+    "ORDER BY n.id ASC LIMIT 128;"
+  )?
+  defer fst.finalize()
+  _ = fst.bind_text(1, util.norm_slashes(target))?
+  _ = fst.bind_text(2, "%/" + util.norm_slashes(target))?
+  _ = fst.bind_text(3, repo_filter)?
+  while fst.step()?
+    res.seeds.push(read_node_hit_from_stmt(fst, false))
+  end
+
+  # 2. If no file matched, match symbol via FTS5 / exact name
+  if res.seeds.len == 0
+    hits = search_nodes(gdb, target, repo_filter, "", 10, false)?
+    if hits.len > 0
+      # Include all exact-name matches, or top hit if none exact
+      has_exact = false
+      hi: Usize = 0
+      while hi < hits.len
+        if hits[hi].name == target or hits[hi].qual_name == target
+          res.seeds.push(hits[hi])
+          has_exact = true
+        end
+        hi += 1
+      end
+      if !has_exact
+        res.seeds.push(hits[0])
+      end
+    end
+  end
+
+  if res.seeds.len > 0
+    res.hits = compute_blast_radius(gdb, res.seeds, hops, "", limit)?
+  end
+  Result[ImpactResult, String].ok(res)
+end
+
+def query_callers_by_name(
+  gdb: sqlite.SqliteDb,
+  symbol: String,
+  repo_filter: String = "",
+  limit: I64 = 50
+) -> Result[Array[EdgeHit], String]
+  hits = search_nodes(gdb, symbol, repo_filter, "", 8, false)?
+  if hits.len == 0
+    return Result[Array[EdgeHit], String].ok(Array[EdgeHit].new())
+  end
+  merge_direct_callers_for_hits(gdb, hits, limit)
+end
+
+def query_callees_by_name(
+  gdb: sqlite.SqliteDb,
+  symbol: String,
+  repo_filter: String = "",
+  limit: I64 = 50
+) -> Result[Array[EdgeHit], String]
+  hits = search_nodes(gdb, symbol, repo_filter, "", 8, false)?
+  if hits.len == 0
+    return Result[Array[EdgeHit], String].ok(Array[EdgeHit].new())
+  end
+  merge_direct_callees_for_hits(gdb, hits, limit)
+end
+
+def list_repos(gdb: sqlite.SqliteDb) -> Result[Array[RepoInfo], String]
+  out = Array[RepoInfo].new()
+  st = gdb.prepare(
+    "SELECT r.id, r.name, r.root, r.last_sync_ns, " + \
+    "(SELECT COUNT(*) FROM files f WHERE f.repo_id = r.id) AS fc, " + \
+    "(SELECT COUNT(*) FROM nodes n WHERE n.repo_id = r.id) AS nc, " + \
+    "(SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id = e.src_node_id WHERE s.repo_id = r.id) AS ec " + \
+    "FROM repos r ORDER BY r.name ASC;"
+  )?
+  defer st.finalize()
+  while st.step()?
+    ri = RepoInfo.new()
+    ri.id = st.col_i64(0)
+    ri.name = st.col_text(1)
+    ri.root = st.col_text(2)
+    ri.last_sync_ns = st.col_i64(3)
+    ri.file_count = st.col_i64(4)
+    ri.node_count = st.col_i64(5)
+    ri.edge_count = st.col_i64(6)
+    out.push(ri)
+  end
+  Result[Array[RepoInfo], String].ok(out)
+end
+
+def get_graph_stats(gdb: sqlite.SqliteDb, db_path: String, repo_filter: String = "") -> Result[GraphStats, String]
+  gs = GraphStats.new()
+  gs.repo_count = gdb.query_i64("SELECT COUNT(*) FROM repos;")? ?? 0
+  if repo_filter.len == 0
+    gs.file_count = gdb.query_i64("SELECT COUNT(*) FROM files;")? ?? 0
+    gs.node_count = gdb.query_i64("SELECT COUNT(*) FROM nodes;")? ?? 0
+    gs.edge_count = gdb.query_i64("SELECT COUNT(*) FROM edges;")? ?? 0
+    gs.resolved_edges = gdb.query_i64("SELECT COUNT(*) FROM edges WHERE resolved = 1;")? ?? 0
+    gs.cross_repo_edges = gdb.query_i64(
+      "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id = e.src_node_id JOIN nodes d ON d.id = e.dst_node_id WHERE s.repo_id != d.repo_id;"
+    )? ?? 0
+    gs.h_files = gdb.query_i64("SELECT COUNT(*) FROM files WHERE lang = 'h';")? ?? 0
+    gs.c_files = gdb.query_i64("SELECT COUNT(*) FROM files WHERE lang = 'c';")? ?? 0
+    gs.cpp_files = gdb.query_i64("SELECT COUNT(*) FROM files WHERE lang = 'cpp';")? ?? 0
+    gs.zig_files = gdb.query_i64("SELECT COUNT(*) FROM files WHERE lang = 'zig';")? ?? 0
+  else
+    st_f = gdb.prepare("SELECT f.lang, COUNT(*) FROM files f JOIN repos r ON r.id = f.repo_id WHERE r.name = ?1 GROUP BY f.lang;")?
+    defer st_f.finalize()
+    _ = st_f.bind_text(1, repo_filter)?
+    while st_f.step()?
+      lg = st_f.col_text(0)
+      cnt = st_f.col_i64(1)
+      gs.file_count += cnt
+      if lg == "h"
+        gs.h_files = cnt
+      elsif lg == "c"
+        gs.c_files = cnt
+      elsif lg == "cpp"
+        gs.cpp_files = cnt
+      elsif lg == "zig"
+        gs.zig_files = cnt
+      end
+    end
+    st_n = gdb.prepare("SELECT COUNT(*) FROM nodes n JOIN repos r ON r.id = n.repo_id WHERE r.name = ?1;")?
+    defer st_n.finalize()
+    _ = st_n.bind_text(1, repo_filter)?
+    if st_n.step()?
+      gs.node_count = st_n.col_i64(0)
+    end
+    st_e = gdb.prepare("SELECT COUNT(*), SUM(CASE WHEN e.resolved = 1 THEN 1 ELSE 0 END) FROM edges e JOIN nodes s ON s.id = e.src_node_id JOIN repos r ON r.id = s.repo_id WHERE r.name = ?1;")?
+    defer st_e.finalize()
+    _ = st_e.bind_text(1, repo_filter)?
+    if st_e.step()?
+      gs.edge_count = st_e.col_i64(0)
+      gs.resolved_edges = st_e.col_i64(1)
+    end
+  end
+  st_sz = util.stat_file(db_path)
+  if st_sz.ok
+    gs.db_bytes = st_sz.size_bytes
+  end
+  Result[GraphStats, String].ok(gs)
+end
+
+# ---------- JSON & Text Renderers ----------
+
+def node_hit_to_json(h: NodeHit) -> json.JsonValue
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("id", json.j_int(h.id)))
+  fs.push(json.JsonField.new("repo", json.j_str(h.repo_name)))
+  fs.push(json.JsonField.new("qual_name", json.j_str(h.qual_name)))
+  fs.push(json.JsonField.new("name", json.j_str(h.name)))
+  fs.push(json.JsonField.new("kind", json.j_str(h.kind)))
+  fs.push(json.JsonField.new("lang", json.j_str(h.lang)))
+  fs.push(json.JsonField.new("file", json.j_str(h.rel_path)))
+  fs.push(json.JsonField.new("line_start", json.j_int(h.line_start.to_i64)))
+  fs.push(json.JsonField.new("line_end", json.j_int(h.line_end.to_i64)))
+  fs.push(json.JsonField.new("signature", json.j_str(h.signature)))
+  fs.push(json.JsonField.new("is_public", json.j_bool(h.is_public)))
+  fs.push(json.JsonField.new("is_nogc", json.j_bool(h.is_nogc)))
+  fs.push(json.JsonField.new("is_export", json.j_bool(h.is_export)))
+  if h.snippet.len > 0
+    fs.push(json.JsonField.new("snippet", json.j_str(h.snippet)))
+  end
+  json.j_obj(fs)
+end
+
+def edge_hit_to_json(e: EdgeHit) -> json.JsonValue
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("repo", json.j_str(e.repo_name)))
+  fs.push(json.JsonField.new("file", json.j_str(e.rel_path)))
+  fs.push(json.JsonField.new("qual_name", json.j_str(e.qual_name)))
+  fs.push(json.JsonField.new("name", json.j_str(e.name)))
+  fs.push(json.JsonField.new("kind", json.j_str(e.kind)))
+  fs.push(json.JsonField.new("edge_kind", json.j_str(e.edge_kind)))
+  fs.push(json.JsonField.new("line", json.j_int(e.line.to_i64)))
+  fs.push(json.JsonField.new("resolved", json.j_bool(e.resolved)))
+  json.j_obj(fs)
+end
+
+def blast_hit_to_json(b: BlastHit) -> json.JsonValue
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("hop", json.j_int(b.hop.to_i64)))
+  fs.push(json.JsonField.new("repo", json.j_str(b.repo_name)))
+  fs.push(json.JsonField.new("file", json.j_str(b.rel_path)))
+  fs.push(json.JsonField.new("qual_name", json.j_str(b.qual_name)))
+  fs.push(json.JsonField.new("name", json.j_str(b.name)))
+  fs.push(json.JsonField.new("kind", json.j_str(b.kind)))
+  fs.push(json.JsonField.new("edge_kind", json.j_str(b.edge_kind)))
+  fs.push(json.JsonField.new("line", json.j_int(b.line_start.to_i64)))
+  fs.push(json.JsonField.new("via", json.j_str(b.via_qual)))
+  json.j_obj(fs)
+end
+
+def render_explore_json(er: ExploreResult) -> String
+  matches_a = Array[json.JsonValue].new()
+  i: Usize = 0
+  while i < er.hits.len
+    matches_a.push(node_hit_to_json(er.hits[i]))
+    i += 1
+  end
+  callers_a = Array[json.JsonValue].new()
+  ci: Usize = 0
+  while ci < er.callers.len
+    callers_a.push(edge_hit_to_json(er.callers[ci]))
+    ci += 1
+  end
+  callees_a = Array[json.JsonValue].new()
+  cei: Usize = 0
+  while cei < er.callees.len
+    callees_a.push(edge_hit_to_json(er.callees[cei]))
+    cei += 1
+  end
+  blast_a = Array[json.JsonValue].new()
+  bi: Usize = 0
+  while bi < er.blast.len
+    blast_a.push(blast_hit_to_json(er.blast[bi]))
+    bi += 1
+  end
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("query", json.j_str(er.query)))
+  fs.push(json.JsonField.new("matches", json.j_arr(matches_a)))
+  fs.push(json.JsonField.new("callers", json.j_arr(callers_a)))
+  fs.push(json.JsonField.new("callees", json.j_arr(callees_a)))
+  fs.push(json.JsonField.new("blast_radius", json.j_arr(blast_a)))
+  json.stringify(json.j_obj(fs)) + "\n"
+end
+
+def render_explore_text(er: ExploreResult) -> String
+  if er.hits.len == 0
+    return "No symbols matched '#{er.query}'.\n"
+  end
+  bb = io.ByteBuf.new()
+  top = er.hits[0]
+  tags = ""
+  if top.is_nogc
+    tags = tags + " @[nogc]"
+  end
+  if top.is_export
+    tags = tags + " @[export]"
+  end
+  if !top.is_public
+    tags = tags + " (priv)"
+  end
+  bb.write_str("[#{top.repo_name}] #{top.kind} #{top.name}#{tags}  #{top.rel_path}:#{top.line_start}-#{top.line_end}\n")
+  if top.signature.len > 0
+    bb.write_str("  sig: #{top.signature}\n")
+  end
+  if top.snippet.len > 0
+    bb.write_str(top.snippet)
+  end
+
+  if er.hits.len > 1
+    bb.write_str("Other matches (#{er.hits.len - 1}):\n")
+    i: Usize = 1
+    while i < er.hits.len
+      h = er.hits[i]
+      bb.write_str("  - [#{h.repo_name}] #{h.kind} #{h.name} (#{h.rel_path}:#{h.line_start})\n")
+      i += 1
+    end
+  end
+
+  bb.write_str("Direct callers (#{er.callers.len}):\n")
+  ci: Usize = 0
+  while ci < er.callers.len
+    c = er.callers[ci]
+    bb.write_str("  <- [#{c.repo_name}] #{c.name} [#{c.edge_kind}] (#{c.rel_path}:#{c.line})\n")
+    ci += 1
+  end
+
+  bb.write_str("Direct callees (#{er.callees.len}):\n")
+  cei: Usize = 0
+  while cei < er.callees.len
+    ce = er.callees[cei]
+    if ce.resolved
+      bb.write_str("  -> [#{ce.repo_name}] #{ce.name} [#{ce.edge_kind}] (#{ce.rel_path}:#{ce.line})\n")
+    else
+      bb.write_str("  -> #{ce.name} [#{ce.edge_kind}, unresolved] (line #{ce.line})\n")
+    end
+    cei += 1
+  end
+
+  bb.write_str("Blast radius (#{er.blast.len}):\n")
+  bi: Usize = 0
+  while bi < er.blast.len
+    b = er.blast[bi]
+    bb.write_str("  [hop #{b.hop}] [#{b.repo_name}] #{b.kind} #{b.name} (#{b.rel_path}:#{b.line_start}) via #{b.via_qual}\n")
+    bi += 1
+  end
+  bb.to_string()
+end
+
+def render_impact_json(ir: ImpactResult) -> String
+  seeds_a = Array[json.JsonValue].new()
+  si: Usize = 0
+  while si < ir.seeds.len
+    seeds_a.push(node_hit_to_json(ir.seeds[si]))
+    si += 1
+  end
+
+  # Group hits by repo + file
+  group_keys = Array[String].new()
+  group_map = map.StrKeyMap[Array[BlastHit]].new()
+  repo_set = map.StrIntMap.new()
+  bi: Usize = 0
+  while bi < ir.hits.len
+    b = ir.hits[bi]
+    repo_set.set(b.repo_name, 1)
+    gk = "#{b.repo_name}|#{b.rel_path}"
+    ex = group_map.get(gk)
+    if ex == nil
+      arr = Array[BlastHit].new()
+      arr.push(b)
+      group_map.set(gk, arr)
+      group_keys.push(gk)
+    else
+      ex.push(b)
+    end
+    bi += 1
+  end
+
+  groups_a = Array[json.JsonValue].new()
+  gi: Usize = 0
+  while gi < group_keys.len
+    gk = group_keys[gi]
+    list = group_map.get(gk)
+    if list != nil and list.len > 0
+      items_a = Array[json.JsonValue].new()
+      li: Usize = 0
+      while li < list.len
+        items_a.push(blast_hit_to_json(list[li]))
+        li += 1
+      end
+      gf = Array[json.JsonField].new()
+      gf.push(json.JsonField.new("repo", json.j_str(list[0].repo_name)))
+      gf.push(json.JsonField.new("file", json.j_str(list[0].rel_path)))
+      gf.push(json.JsonField.new("nodes", json.j_arr(items_a)))
+      groups_a.push(json.j_obj(gf))
+    end
+    gi += 1
+  end
+
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("target", json.j_str(ir.target)))
+  fs.push(json.JsonField.new("seed_count", json.j_int(ir.seeds.len.to_i64)))
+  fs.push(json.JsonField.new("impacted_nodes", json.j_int(ir.hits.len.to_i64)))
+  fs.push(json.JsonField.new("impacted_files", json.j_int(group_keys.len.to_i64)))
+  fs.push(json.JsonField.new("impacted_repos", json.j_int(repo_set.len().to_i64)))
+  fs.push(json.JsonField.new("seeds", json.j_arr(seeds_a)))
+  fs.push(json.JsonField.new("groups", json.j_arr(groups_a)))
+  json.stringify(json.j_obj(fs)) + "\n"
+end
+
+def render_impact_text(ir: ImpactResult) -> String
+  if ir.seeds.len == 0
+    return "No symbol or file matched '#{ir.target}'.\n"
+  end
+  bb = io.ByteBuf.new()
+  group_keys = Array[String].new()
+  group_map = map.StrKeyMap[Array[BlastHit]].new()
+  repo_set = map.StrIntMap.new()
+  bi: Usize = 0
+  while bi < ir.hits.len
+    b = ir.hits[bi]
+    repo_set.set(b.repo_name, 1)
+    gk = "#{b.repo_name}|#{b.rel_path}"
+    ex = group_map.get(gk)
+    if ex == nil
+      arr = Array[BlastHit].new()
+      arr.push(b)
+      group_map.set(gk, arr)
+      group_keys.push(gk)
+    else
+      ex.push(b)
+    end
+    bi += 1
+  end
+  bb.write_str("Impact for '#{ir.target}': #{ir.hits.len} node(s), #{group_keys.len} file(s), #{repo_set.len()} repo(s)\n")
+  gi: Usize = 0
+  while gi < group_keys.len
+    list = group_map.get(group_keys[gi])
+    if list != nil and list.len > 0
+      bb.write_str("  [#{list[0].repo_name}] #{list[0].rel_path}\n")
+      li: Usize = 0
+      while li < list.len
+        it = list[li]
+        bb.write_str("    hop #{it.hop}: #{it.kind} #{it.name} [#{it.edge_kind}] (line #{it.line_start})\n")
+        li += 1
+      end
+    end
+    gi += 1
+  end
+  bb.to_string()
+end
+
+def render_search_json(query: String, hits: Array[NodeHit]) -> String
+  arr = Array[json.JsonValue].new()
+  i: Usize = 0
+  while i < hits.len
+    arr.push(node_hit_to_json(hits[i]))
+    i += 1
+  end
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("query", json.j_str(query)))
+  fs.push(json.JsonField.new("count", json.j_int(hits.len.to_i64)))
+  fs.push(json.JsonField.new("results", json.j_arr(arr)))
+  json.stringify(json.j_obj(fs)) + "\n"
+end
+
+def render_search_text(query: String, hits: Array[NodeHit]) -> String
+  if hits.len == 0
+    return "No matches for '#{query}'.\n"
+  end
+  bb = io.ByteBuf.new()
+  i: Usize = 0
+  while i < hits.len
+    h = hits[i]
+    bb.write_str("[#{h.repo_name}] #{h.kind} #{h.name}  #{h.rel_path}:#{h.line_start}\n")
+    i += 1
+  end
+  bb.to_string()
+end
+
+def render_edges_json(label: String, symbol: String, edges: Array[EdgeHit]) -> String
+  arr = Array[json.JsonValue].new()
+  i: Usize = 0
+  while i < edges.len
+    arr.push(edge_hit_to_json(edges[i]))
+    i += 1
+  end
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("symbol", json.j_str(symbol)))
+  fs.push(json.JsonField.new("count", json.j_int(edges.len.to_i64)))
+  fs.push(json.JsonField.new(label, json.j_arr(arr)))
+  json.stringify(json.j_obj(fs)) + "\n"
+end
+
+def render_edges_text(direction: String, symbol: String, edges: Array[EdgeHit]) -> String
+  if edges.len == 0
+    return "No #{direction} found for '#{symbol}'.\n"
+  end
+  bb = io.ByteBuf.new()
+  bb.write_str("#{direction} of '#{symbol}' (#{edges.len}):\n")
+  i: Usize = 0
+  while i < edges.len
+    e = edges[i]
+    if e.resolved
+      bb.write_str("  [#{e.repo_name}] #{e.name} [#{e.edge_kind}] (#{e.rel_path}:#{e.line})\n")
+    else
+      bb.write_str("  #{e.name} [#{e.edge_kind}, unresolved] (line #{e.line})\n")
+    end
+    i += 1
+  end
+  bb.to_string()
+end
+
+def render_repos_json(repos: Array[RepoInfo]) -> String
+  arr = Array[json.JsonValue].new()
+  i: Usize = 0
+  while i < repos.len
+    r = repos[i]
+    rf = Array[json.JsonField].new()
+    rf.push(json.JsonField.new("name", json.j_str(r.name)))
+    rf.push(json.JsonField.new("root", json.j_str(r.root)))
+    rf.push(json.JsonField.new("files", json.j_int(r.file_count)))
+    rf.push(json.JsonField.new("nodes", json.j_int(r.node_count)))
+    rf.push(json.JsonField.new("edges", json.j_int(r.edge_count)))
+    arr.push(json.j_obj(rf))
+    i += 1
+  end
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("repos", json.j_arr(arr)))
+  json.stringify(json.j_obj(fs)) + "\n"
+end
+
+def render_repos_text(repos: Array[RepoInfo]) -> String
+  if repos.len == 0
+    return "No repositories indexed.\n"
+  end
+  bb = io.ByteBuf.new()
+  i: Usize = 0
+  while i < repos.len
+    r = repos[i]
+    bb.write_str("#{r.name}  files=#{r.file_count} nodes=#{r.node_count} edges=#{r.edge_count}  #{r.root}\n")
+    i += 1
+  end
+  bb.to_string()
+end
+
+def render_stats_json(gs: GraphStats) -> String
+  fs = Array[json.JsonField].new()
+  fs.push(json.JsonField.new("repos", json.j_int(gs.repo_count)))
+  fs.push(json.JsonField.new("files", json.j_int(gs.file_count)))
+  fs.push(json.JsonField.new("nodes", json.j_int(gs.node_count)))
+  fs.push(json.JsonField.new("edges", json.j_int(gs.edge_count)))
+  fs.push(json.JsonField.new("resolved_edges", json.j_int(gs.resolved_edges)))
+  fs.push(json.JsonField.new("cross_repo_edges", json.j_int(gs.cross_repo_edges)))
+  fs.push(json.JsonField.new("h_files", json.j_int(gs.h_files)))
+  fs.push(json.JsonField.new("c_files", json.j_int(gs.c_files)))
+  fs.push(json.JsonField.new("cpp_files", json.j_int(gs.cpp_files)))
+  fs.push(json.JsonField.new("zig_files", json.j_int(gs.zig_files)))
+  fs.push(json.JsonField.new("db_bytes", json.j_int(gs.db_bytes)))
+  json.stringify(json.j_obj(fs)) + "\n"
+end
+
+def render_stats_text(gs: GraphStats) -> String
+  "repos=#{gs.repo_count} files=#{gs.file_count} (h=#{gs.h_files} c=#{gs.c_files} cpp=#{gs.cpp_files} zig=#{gs.zig_files}) " + \
+  "nodes=#{gs.node_count} edges=#{gs.edge_count} resolved=#{gs.resolved_edges} cross_repo=#{gs.cross_repo_edges} db_bytes=#{gs.db_bytes}\n"
+end

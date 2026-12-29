@@ -1,0 +1,351 @@
+# Structural extractor for Zig (.zig) files.
+
+import "std/io" as io
+import "std/str" as str
+import "lexer"
+import "types"
+import "util"
+
+priv class ZBraceFrame
+  kind: String       # "file", "struct", "enum", "union", "fn", "method", "block"
+  node_idx: I64
+  qual_name: String
+  type_name: String
+
+  def initialize(@kind: String, @node_idx: I64, @qual_name: String, @type_name: String)
+  end
+end
+
+priv def is_zig_call_skip_kw(w: String) -> Bool
+  w == "if" or w == "else" or w == "while" or w == "for" or w == "switch" or \
+  w == "catch" or w == "orelse" or w == "return" or w == "try" or w == "defer" or \
+  w == "errdefer" or w == "comptime" or w == "inline" or w == "asm" or \
+  w == "volatile" or w == "suspend" or w == "resume" or w == "nosuspend" or \
+  w == "async" or w == "await" or w == "and" or w == "or" or w == "fn"
+end
+
+priv def skip_zig_parens(toks: Array[lexer.Tok], start_i: Usize) -> Usize
+  i = start_i
+  if i >= toks.len or toks[i].text != "("
+    return i
+  end
+  depth: I32 = 0
+  while i < toks.len
+    if toks[i].text == "("
+      depth += 1
+    elsif toks[i].text == ")"
+      depth -= 1
+      if depth == 0
+        return i + 1
+      end
+    end
+    i += 1
+  end
+  i
+end
+
+priv def compact_zig_sig(toks: Array[lexer.Tok], from_i: Usize, to_i: Usize) -> String
+  bb = io.ByteBuf.new()
+  i = from_i
+  lim = to_i
+  if lim > toks.len
+    lim = toks.len
+  end
+  prev_sp = true
+  while i < lim
+    t = toks[i]
+    if t.kind == lexer.tk_newline
+      if !prev_sp
+        bb.write_byte(' ')
+        prev_sp = true
+      end
+    else
+      if !prev_sp and t.text != "(" and t.text != ")" and t.text != "," and t.text != ":" and t.text != "."
+        bb.write_byte(' ')
+      end
+      bb.write_str(t.text)
+      prev_sp = false
+    end
+    if bb.len() > 160
+      bb.write_str("...")
+      break
+    end
+    i += 1
+  end
+  str.trim(bb.to_string())
+end
+
+def extract_zig_file(repo_name: String, rel_path: String, src: String) -> ParsedFile
+  pf = ParsedFile.new()
+  offs = util.compute_line_offsets(src)
+  total_lines = offs.len.to_i32
+  file_qual = "#{repo_name}:#{rel_path}"
+
+  pf.nodes.push(SymNode.new(
+    file_qual, rel_path, "file", "zig", rel_path,
+    1, total_lines, "", "", true, false, false, ""
+  ))
+
+  toks = lexer.tokenize_source(src, "zig")
+  stack = Array[ZBraceFrame].new()
+  stack.push(ZBraceFrame.new("file", 0, file_qual, ""))
+
+  seen_calls = Array[String].new()
+  seen_refs = Array[String].new()
+
+  pending_pub = false
+  pending_export = false
+
+  i: Usize = 0
+  while i < toks.len
+    t = toks[i]
+
+    if t.kind == lexer.tk_newline
+      i += 1
+      next
+    end
+
+    cur_top = stack[stack.len - 1]
+    in_fn = (cur_top.kind == "fn" or cur_top.kind == "method" or cur_top.kind == "block")
+    in_type = (cur_top.kind == "struct" or cur_top.kind == "enum" or cur_top.kind == "union")
+    at_decl_scope = (cur_top.kind == "file" or in_type)
+
+    # `@import("...")` anywhere
+    if t.text == "@" and i + 4 < toks.len and toks[i + 1].kind == lexer.tk_ident and toks[i + 1].text == "import" and toks[i + 2].text == "(" and toks[i + 3].kind == lexer.tk_str
+      spec = toks[i + 3].text
+      alias = util.basename_str(spec)
+      if i >= 3 and toks[i - 1].text == "=" and toks[i - 2].kind == lexer.tk_ident
+        alias = toks[i - 2].text
+      end
+      pf.imports.push(ImportDecl.new(alias, spec, t.line))
+      pf.edges.push(RawEdge.new(file_qual, spec, alias, "imports", t.line))
+      i += 5
+      next
+    end
+
+    if t.text == "{"
+      stack.push(ZBraceFrame.new("block", -1, cur_top.qual_name, cur_top.type_name))
+      pending_pub = false
+      pending_export = false
+      i += 1
+      next
+    end
+
+    if t.text == "}"
+      if stack.len > 1
+        popped = stack[stack.len - 1]
+        _ = stack.pop()
+        if popped.node_idx >= 0 and popped.node_idx.to_usize < pf.nodes.len
+          pf.nodes[popped.node_idx.to_usize].line_end = t.line
+        end
+      end
+      pending_pub = false
+      pending_export = false
+      i += 1
+      next
+    end
+
+    if at_decl_scope and t.kind == lexer.tk_ident
+      if t.text == "pub"
+        pending_pub = true
+        i += 1
+        next
+      elsif t.text == "export"
+        pending_export = true
+        pending_pub = true
+        i += 1
+        next
+      elsif t.text == "inline" or t.text == "extern" or t.text == "comptime"
+        i += 1
+        next
+      end
+
+      # `fn name(...) Ret {`
+      if t.text == "fn" and i + 2 < toks.len and toks[i + 1].kind == lexer.tk_ident and toks[i + 2].text == "("
+        fn_name = toks[i + 1].text
+        after_p = skip_zig_parens(toks, i + 2)
+        tail = after_p
+        while tail < toks.len and toks[tail].text != "{" and toks[tail].text != ";"
+          tail += 1
+        end
+        is_def = (tail < toks.len and toks[tail].text == "{")
+        fn_kind = "fn"
+        parent_q = cur_top.qual_name
+        fn_qual = "#{file_qual}::#{fn_name}"
+        if in_type
+          fn_kind = "method"
+          fn_qual = "#{file_qual}::#{cur_top.type_name}.#{fn_name}"
+        end
+        sig = compact_zig_sig(toks, i, tail)
+        n_idx = pf.nodes.len.to_i64
+        pf.nodes.push(SymNode.new(
+          fn_qual, fn_name, fn_kind, "zig", rel_path,
+          t.line, t.line, sig, "", pending_pub, false, pending_export, parent_q
+        ))
+        pf.edges.push(RawEdge.new(parent_q, fn_qual, "", "contains", t.line))
+
+        # Type references in signature
+        ri = i + 2
+        while ri < tail
+          if toks[ri].kind == lexer.tk_ident and util.is_upper_ident(toks[ri].text)
+            rkey = "#{fn_qual}||#{toks[ri].text}"
+            already_r = false
+            sr: Usize = 0
+            while sr < seen_refs.len
+              if seen_refs[sr] == rkey
+                already_r = true
+                break
+              end
+              sr += 1
+            end
+            if !already_r
+              seen_refs.push(rkey)
+              pf.edges.push(RawEdge.new(fn_qual, toks[ri].text, "", "references", toks[ri].line))
+            end
+          end
+          ri += 1
+        end
+
+        pending_pub = false
+        pending_export = false
+        if is_def
+          stack.push(ZBraceFrame.new(fn_kind, n_idx, fn_qual, cur_top.type_name))
+          i = tail + 1
+        else
+          i = tail + 1
+        end
+        next
+      end
+
+      # `const Name = [packed|extern] struct|enum|union ... {` or `const NAME = ...;`
+      if (t.text == "const" or t.text == "var") and i + 1 < toks.len and toks[i + 1].kind == lexer.tk_ident
+        cname = toks[i + 1].text
+        c_kind = "const"
+        if t.text == "var"
+          c_kind = "global"
+        end
+        # Find `=`
+        eq_i = i + 2
+        while eq_i < toks.len and toks[eq_i].text != "=" and toks[eq_i].text != ";"
+          eq_i += 1
+        end
+        if eq_i < toks.len and toks[eq_i].text == "="
+          rhs = eq_i + 1
+          while rhs < toks.len and toks[rhs].kind == lexer.tk_newline
+            rhs += 1
+          end
+          # Skip packed/extern modifiers before struct/enum/union
+          kw_i = rhs
+          while kw_i < toks.len and toks[kw_i].kind == lexer.tk_ident and \
+                (toks[kw_i].text == "packed" or toks[kw_i].text == "extern")
+            kw_i += 1
+          end
+          if kw_i < toks.len and toks[kw_i].kind == lexer.tk_ident and \
+             (toks[kw_i].text == "struct" or toks[kw_i].text == "enum" or toks[kw_i].text == "union")
+            tk = toks[kw_i].text
+            brace_i = kw_i + 1
+            while brace_i < toks.len and toks[brace_i].text != "{" and toks[brace_i].text != ";"
+              brace_i += 1
+            end
+            if brace_i < toks.len and toks[brace_i].text == "{"
+              t_qual = "#{file_qual}::#{cname}"
+              sig = compact_zig_sig(toks, i, brace_i)
+              n_idx = pf.nodes.len.to_i64
+              pf.nodes.push(SymNode.new(
+                t_qual, cname, tk, "zig", rel_path,
+                t.line, t.line, sig, "", pending_pub, false, false, cur_top.qual_name
+              ))
+              pf.edges.push(RawEdge.new(cur_top.qual_name, t_qual, "", "contains", t.line))
+              stack.push(ZBraceFrame.new(tk, n_idx, t_qual, cname))
+              pending_pub = false
+              pending_export = false
+              i = brace_i + 1
+              next
+            end
+          end
+
+          # Scalar/import const or var
+          semi_i = rhs
+          while semi_i < toks.len and toks[semi_i].text != ";" and toks[semi_i].text != "{"
+            semi_i += 1
+          end
+          # Emit `@import("...")` found inside RHS before semicolon
+          mi = rhs
+          found_import = false
+          while mi + 3 < semi_i
+            if toks[mi].text == "@" and toks[mi + 1].kind == lexer.tk_ident and toks[mi + 1].text == "import" and \
+               toks[mi + 2].text == "(" and toks[mi + 3].kind == lexer.tk_str
+              spec = toks[mi + 3].text
+              pf.imports.push(ImportDecl.new(cname, spec, toks[mi].line))
+              pf.edges.push(RawEdge.new(file_qual, spec, cname, "imports", toks[mi].line))
+              found_import = true
+              mi += 4
+              next
+            end
+            mi += 1
+          end
+          if !found_import
+            c_qual = "#{file_qual}::#{cname}"
+            sig = compact_zig_sig(toks, i, semi_i)
+            pf.nodes.push(SymNode.new(
+              c_qual, cname, c_kind, "zig", rel_path,
+              t.line, t.line, sig, "", pending_pub, false, pending_export, cur_top.qual_name
+            ))
+            pf.edges.push(RawEdge.new(cur_top.qual_name, c_qual, "", "contains", t.line))
+          end
+          pending_pub = false
+          pending_export = false
+          i = semi_i
+          next
+        end
+      end
+    end
+
+    # Calls & references inside Zig fn/method bodies
+    if in_fn and t.kind == lexer.tk_ident
+      caller_qual = cur_top.qual_name
+      is_builtin = (i > 0 and toks[i - 1].text == "@")
+      if !is_builtin and i + 1 < toks.len and toks[i + 1].text == "(" and !is_zig_call_skip_kw(t.text)
+        hint = ""
+        if i >= 2 and toks[i - 1].text == "." and toks[i - 2].kind == lexer.tk_ident
+          hint = toks[i - 2].text
+        end
+        ckey = "#{caller_qual}|#{hint}|#{t.text}"
+        seen_c = false
+        si: Usize = 0
+        while si < seen_calls.len
+          if seen_calls[si] == ckey
+            seen_c = true
+            break
+          end
+          si += 1
+        end
+        if !seen_c
+          seen_calls.push(ckey)
+          pf.edges.push(RawEdge.new(caller_qual, t.text, hint, "calls", t.line))
+        end
+      elsif !is_builtin and util.is_upper_ident(t.text)
+        rkey = "#{caller_qual}||#{t.text}"
+        seen_r = false
+        ri: Usize = 0
+        while ri < seen_refs.len
+          if seen_refs[ri] == rkey
+            seen_r = true
+            break
+          end
+          ri += 1
+        end
+        if !seen_r
+          seen_refs.push(rkey)
+          pf.edges.push(RawEdge.new(caller_qual, t.text, "", "references", t.line))
+        end
+      end
+    end
+
+    pending_pub = false
+    pending_export = false
+    i += 1
+  end
+
+  pf
+end

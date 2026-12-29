@@ -1,0 +1,386 @@
+# Repository census scanner: noise/build/generated/test exclusion and sightline.json I/O.
+
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/result"
+import "std/str" as str
+import "types"
+import "util"
+
+def is_skipped_dir_name(name: String) -> Bool
+  name == ".git" or name == ".hg" or name == ".svn" or name == ".sightline" or \
+  name == "build" or name == "dist" or name == "out" or name == "target" or \
+  name == "zig-cache" or name == ".zig-cache" or name == "zig-out" or \
+  name == "node_modules" or name == "__pycache__" or name == ".cache" or \
+  name == ".gradle" or name == ".bsp" or name == ".scala-build" or \
+  name == ".vscode" or name == ".idea" or name == ".cargo"
+end
+
+def detect_source_lang(rel_path: String) -> String
+  ext = str.to_lower(path.extension(rel_path))
+  if ext == ".hln"
+    return "h"
+  elsif ext == ".c" or ext == ".h"
+    return "c"
+  elsif ext == ".cpp" or ext == ".cc" or ext == ".cxx" or ext == ".hpp" or ext == ".hh" or ext == ".hxx"
+    return "cpp"
+  elsif ext == ".zig"
+    return "zig"
+  end
+  ""
+end
+
+def is_generated_noise_file(rel_path: String) -> Bool
+  low = str.to_lower(util.norm_slashes(rel_path))
+  base = util.basename_str(low)
+  if str.contains(low, "bootstrap/hlc_seed")
+    return true
+  end
+  if str.starts_with(base, "hlc_seed") and (str.ends_with(base, ".c") or str.ends_with(base, ".h"))
+    return true
+  end
+  if str.ends_with(base, ".generated.c") or str.ends_with(base, ".generated.h")
+    return true
+  end
+  false
+end
+
+def is_test_rel_path(rel_path: String) -> Bool
+  low = str.to_lower(util.norm_slashes(rel_path))
+  parts = str.split(low, '/')
+  i: Usize = 0
+  while i < parts.len
+    seg = parts[i]
+    if seg == "test" or seg == "tests" or seg == "fixture" or seg == "fixtures" or \
+       seg == "testdata" or seg == "example" or seg == "examples" or \
+       seg == "bench" or seg == "benches" or seg == "benchmark" or seg == "benchmarks" or seg == "fuzz"
+      return true
+    end
+    i += 1
+  end
+  base = util.basename_str(low)
+  if str.starts_with(base, "test_")
+    return true
+  end
+  if str.ends_with(base, "_test.hln") or str.ends_with(base, "_tests.hln") or \
+     str.ends_with(base, "_test.c") or str.ends_with(base, "_test.cpp") or \
+     str.ends_with(base, "_test.cc") or str.ends_with(base, "_test.zig")
+    return true
+  end
+  false
+end
+
+def matches_any_ignore(rel_path: String, ignores: Array[String]) -> Bool
+  i: Usize = 0
+  while i < ignores.len
+    pat = ignores[i]
+    if pat.len > 0
+      if util.glob_match(pat, rel_path) or util.glob_match("**/" + pat, rel_path)
+        return true
+      end
+    end
+    i += 1
+  end
+  false
+end
+
+priv def walk_census_dir(
+  abs_dir: String,
+  rel_dir: String,
+  include_tests: Bool,
+  max_file_bytes: I64,
+  ignores: Array[String],
+  sum: CensusRepoSummary
+) -> Void
+  entries_res = fs.list_dir(abs_dir)
+  entries = Array[fs.DirEntry].new()
+  match entries_res
+  when .ok(list)
+    entries = list
+  when .err(_)
+    return
+  end
+
+  i: Usize = 0
+  while i < entries.len
+    ent = entries[i]
+    rel = ent.name
+    if rel_dir.len > 0
+      rel = rel_dir + "/" + ent.name
+    end
+    abs = path.join(abs_dir, ent.name)
+
+    match ent.kind
+    when .symlink
+      sum.skipped_files += 1
+      i += 1
+      next
+    when .dir
+      if is_skipped_dir_name(ent.name) or matches_any_ignore(rel, ignores) or matches_any_ignore(rel + "/", ignores)
+        sum.skipped_dirs += 1
+        i += 1
+        next
+      end
+      if !include_tests and is_test_rel_path(rel)
+        sum.skipped_dirs += 1
+        i += 1
+        next
+      end
+      walk_census_dir(abs, rel, include_tests, max_file_bytes, ignores, sum)
+    when .file
+      if matches_any_ignore(rel, ignores) or is_generated_noise_file(rel)
+        sum.skipped_files += 1
+        i += 1
+        next
+      end
+      lang = detect_source_lang(rel)
+      if lang.len == 0
+        sum.skipped_files += 1
+        i += 1
+        next
+      end
+      is_t = is_test_rel_path(rel)
+      if !include_tests and is_t
+        sum.skipped_tests += 1
+        sum.skipped_files += 1
+        i += 1
+        next
+      end
+      st = util.stat_file(abs)
+      if !st.ok
+        sum.skipped_files += 1
+        i += 1
+        next
+      end
+      if max_file_bytes > 0 and st.size_bytes > max_file_bytes
+        sum.skipped_large += 1
+        sum.skipped_files += 1
+        i += 1
+        next
+      end
+      sum.files.push(CensusFile.new(rel, abs, lang, st.size_bytes, is_t))
+      if lang == "h"
+        sum.h_count += 1
+      elsif lang == "c"
+        sum.c_count += 1
+      elsif lang == "cpp"
+        sum.cpp_count += 1
+      elsif lang == "zig"
+        sum.zig_count += 1
+      end
+    when .other
+      sum.skipped_files += 1
+    end
+    i += 1
+  end
+end
+
+def scan_repo_census(
+  spec: RepoSpec,
+  config_dir: String,
+  global_include_tests: Bool,
+  max_file_bytes: I64,
+  ignores: Array[String]
+) -> Result[CensusRepoSummary, String]
+  abs_root = util.resolve_abs_path(spec.root)
+  if !fs.is_dir(abs_root)
+    return Result[CensusRepoSummary, String].err("repository directory not found: #{spec.root}")
+  end
+  rel_root = util.make_rel_path(config_dir, abs_root)
+  eff_tests = global_include_tests or spec.include_tests
+  sum = CensusRepoSummary.new(spec.name, abs_root, rel_root)
+  walk_census_dir(abs_root, "", eff_tests, max_file_bytes, ignores, sum)
+  Result[CensusRepoSummary, String].ok(sum)
+end
+
+def derive_repo_name(root_path: String) -> String
+  abs = util.resolve_abs_path(root_path)
+  b = util.basename_str(abs)
+  if b.len == 0 or b == "/" or b == "."
+    return "root"
+  end
+  b
+end
+
+def config_to_json(cfg: SightlineConfig, config_dir: String) -> json.JsonValue
+  root_fields = Array[json.JsonField].new()
+  root_fields.push(json.JsonField.new("version", json.j_int(1)))
+  db_rel = util.make_rel_path(config_dir, util.abs_from_base(config_dir, cfg.db_path))
+  root_fields.push(json.JsonField.new("db", json.j_str(db_rel)))
+  root_fields.push(json.JsonField.new("include_tests", json.j_bool(cfg.include_tests)))
+  root_fields.push(json.JsonField.new("max_file_bytes", json.j_int(cfg.max_file_bytes)))
+
+  ig_arr = Array[json.JsonValue].new()
+  ii: Usize = 0
+  while ii < cfg.ignores.len
+    ig_arr.push(json.j_str(cfg.ignores[ii]))
+    ii += 1
+  end
+  root_fields.push(json.JsonField.new("ignore", json.j_arr(ig_arr)))
+
+  repos_arr = Array[json.JsonValue].new()
+  ri: Usize = 0
+  while ri < cfg.repos.len
+    r = cfg.repos[ri]
+    rf = Array[json.JsonField].new()
+    rf.push(json.JsonField.new("name", json.j_str(r.name)))
+    rel_root = util.make_rel_path(config_dir, util.abs_from_base(config_dir, r.root))
+    rf.push(json.JsonField.new("root", json.j_str(rel_root)))
+    rf.push(json.JsonField.new("include_tests", json.j_bool(r.include_tests)))
+    repos_arr.push(json.j_obj(rf))
+    ri += 1
+  end
+  root_fields.push(json.JsonField.new("repos", json.j_arr(repos_arr)))
+  json.j_obj(root_fields)
+end
+
+def stringify_json_pretty(v: json.JsonValue, indent: I32 = 0) -> String
+  # Compact clean JSON with 2-space indentation for sightline.json
+  raw = json.stringify(v)
+  _ = raw
+  # Custom pretty-printer over JsonValue
+  out = Array[U8].new()
+  pretty_write_val(v, out, indent)
+  out.push('\n')
+  out.as_slice.to_string
+end
+
+priv def push_spaces(out: Array[U8], n: I32) -> Void
+  i: I32 = 0
+  while i < n
+    out.push(' ')
+    i += 1
+  end
+end
+
+priv def push_s(out: Array[U8], s: String) -> Void
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+priv def pretty_write_val(v: json.JsonValue, out: Array[U8], indent: I32) -> Void
+  match v
+  when .jarr(xs)
+    if xs.len == 0
+      push_s(out, "[]")
+      return
+    end
+    out.push('[')
+    out.push('\n')
+    i: Usize = 0
+    while i < xs.len
+      push_spaces(out, indent + 2)
+      pretty_write_val(xs[i], out, indent + 2)
+      if i + 1 < xs.len
+        out.push(',')
+      end
+      out.push('\n')
+      i += 1
+    end
+    push_spaces(out, indent)
+    out.push(']')
+  when .jobj(fs)
+    if fs.len == 0
+      push_s(out, "{}")
+      return
+    end
+    out.push(123)
+    out.push('\n')
+    i: Usize = 0
+    while i < fs.len
+      push_spaces(out, indent + 2)
+      push_s(out, json.escape_json_str(fs[i].key))
+      push_s(out, ": ")
+      pretty_write_val(fs[i].val, out, indent + 2)
+      if i + 1 < fs.len
+        out.push(',')
+      end
+      out.push('\n')
+      i += 1
+    end
+    push_spaces(out, indent)
+    out.push(125)
+  else
+    push_s(out, json.stringify(v))
+  end
+end
+
+def write_config_file(cfg_path: String, cfg: SightlineConfig) -> Result[Bool, String]
+  abs_cfg = util.resolve_abs_path(cfg_path)
+  cfg_dir = path.dirname(abs_cfg)
+  _ = fs.mkdir_all(cfg_dir)
+  jv = config_to_json(cfg, cfg_dir)
+  txt = stringify_json_pretty(jv)
+  if !fs.write_file(abs_cfg, txt)
+    return Result[Bool, String].err("failed to write config file: #{cfg_path}")
+  end
+  Result[Bool, String].ok(true)
+end
+
+def load_config_file(cfg_path: String) -> Result[SightlineConfig, String]
+  abs_cfg = util.resolve_abs_path(cfg_path)
+  cfg_dir = path.dirname(abs_cfg)
+  txt_opt = fs.read_file(abs_cfg)
+  if txt_opt == nil
+    return Result[SightlineConfig, String].err("cannot read config file: #{cfg_path}")
+  end
+  val = json.parse(txt_opt)?
+  if json.as_obj(val) == nil
+    return Result[SightlineConfig, String].err("sightline config root must be a JSON object")
+  end
+  cfg = SightlineConfig.new()
+  db_s = json.obj_get_str(val, "db")
+  if db_s != nil and db_s.len > 0
+    cfg.db_path = util.abs_from_base(cfg_dir, db_s)
+  else
+    cfg.db_path = util.abs_from_base(cfg_dir, default_db_rel_path())
+  end
+  inc_t = json.obj_get_bool(val, "include_tests")
+  if inc_t != nil
+    cfg.include_tests = inc_t
+  end
+  mfb = json.obj_get_i64(val, "max_file_bytes")
+  if mfb != nil and mfb > 0
+    cfg.max_file_bytes = mfb
+  end
+  ig_v = json.obj_get(val, "ignore")
+  if ig_v != nil
+    ig_arr = json.as_arr(ig_v)
+    if ig_arr != nil
+      ii: Usize = 0
+      while ii < ig_arr.len
+        s = json.as_str(ig_arr[ii])
+        if s != nil and s.len > 0
+          cfg.ignores.push(s)
+        end
+        ii += 1
+      end
+    end
+  end
+  rep_v = json.obj_get(val, "repos")
+  if rep_v != nil
+    rep_arr = json.as_arr(rep_v)
+    if rep_arr != nil
+      ri: Usize = 0
+      while ri < rep_arr.len
+        item = rep_arr[ri]
+        r_root = json.obj_get_str(item, "root") ?? ""
+        r_name = json.obj_get_str(item, "name") ?? ""
+        r_inc = json.obj_get_bool(item, "include_tests") ?? cfg.include_tests
+        if r_root.len > 0
+          abs_r = util.abs_from_base(cfg_dir, r_root)
+          if r_name.len == 0
+            r_name = derive_repo_name(abs_r)
+          end
+          cfg.repos.push(RepoSpec.new(r_name, abs_r, r_inc))
+        end
+        ri += 1
+      end
+    end
+  end
+  Result[SightlineConfig, String].ok(cfg)
+end

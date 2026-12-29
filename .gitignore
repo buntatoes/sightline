@@ -1,0 +1,11 @@
+build/
+.sightline/
+*.o
+*.a
+*.so
+*.out
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store

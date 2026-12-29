@@ -1,0 +1,1144 @@
+# Visual code knowledge graph builder & renderer (PNG, SVG, interactive HTML, DOT, Mermaid).
+# Always routes default outputs into <Pictures>/sightline/.
+
+import "hl_sqlite" as sqlite
+import "std/compress/flate" as flate
+import "std/fs" as fs
+import "std/hash/adler32" as adler32
+import "std/hash/crc32" as crc32
+import "std/io" as io
+import "std/json" as json
+import "std/map" as map
+import "std/path" as path
+import "std/result"
+import "std/str" as str
+import "font5x7"
+import "query"
+import "types"
+import "util"
+
+class VisNode
+  qual_name: String
+  label: String
+  subtitle: String
+  kind: String
+  repo_name: String
+  layer: I32
+  col_idx: I32
+  x: I32
+  y: I32
+  w: I32
+  h: I32
+  is_focus: Bool
+
+  def initialize(
+    @qual_name: String,
+    @label: String,
+    @subtitle: String,
+    @kind: String,
+    @repo_name: String,
+    @layer: I32,
+    @is_focus: Bool
+  )
+    @col_idx = 0
+    @x = 0
+    @y = 0
+    @w = 276
+    @h = 62
+  end
+end
+
+class VisEdge
+  from_idx: Usize
+  to_idx: Usize
+  kind: String
+
+  def initialize(@from_idx: Usize, @to_idx: Usize, @kind: String)
+  end
+end
+
+class VisGraph
+  title: String
+  summary: String
+  slug: String
+  nodes: Array[VisNode]
+  edges: Array[VisEdge]
+  width: I32
+  height: I32
+
+  def initialize(@title: String, @summary: String, @slug: String)
+    @nodes = Array[VisNode].new()
+    @edges = Array[VisEdge].new()
+    @width = 1120
+    @height = 640
+  end
+end
+
+class GraphRenderResult
+  out_path: String
+  format: String
+  node_count: I64
+  edge_count: I64
+  width: I32
+  height: I32
+
+  def initialize(@out_path: String, @format: String, @node_count: I64, @edge_count: I64, @width: I32, @height: I32)
+  end
+end
+
+priv def clamp_i32(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo return lo end
+  if v > hi return hi end
+  v
+end
+
+priv def abs_i32(v: I32) -> I32
+  if v < 0 return -v end
+  v
+end
+
+priv def trim_ellipsis(s: String, max_chars: Usize) -> String
+  if s.len <= max_chars
+    return s
+  end
+  if max_chars <= 3
+    return s.slice(0, max_chars).to_string
+  end
+  s.slice(0, max_chars - 3).to_string + "..."
+end
+
+priv def add_vis_node(
+  vg: VisGraph,
+  idx_map: map.StrIntMap,
+  qual: String,
+  label: String,
+  subtitle: String,
+  kind: String,
+  repo_name: String,
+  layer: I32,
+  is_focus: Bool
+) -> Usize
+  ex = idx_map.get(qual)
+  if ex != nil
+    idx = ex.to_usize
+    if is_focus
+      vg.nodes[idx].is_focus = true
+      vg.nodes[idx].layer = 0
+    end
+    return idx
+  end
+  idx = vg.nodes.len
+  idx_map.set(qual, idx.to_i64)
+  vg.nodes.push(VisNode.new(qual, label, subtitle, kind, repo_name, layer, is_focus))
+  idx
+end
+
+priv def add_vis_edge(
+  vg: VisGraph,
+  seen_edges: map.StrIntMap,
+  from_i: Usize,
+  to_i: Usize,
+  kind: String
+) -> Void
+  if from_i == to_i
+    return
+  end
+  k = "#{from_i}->#{to_i}|#{kind}"
+  if seen_edges.get(k) != nil
+    return
+  end
+  seen_edges.set(k, 1)
+  vg.edges.push(VisEdge.new(from_i, to_i, kind))
+end
+
+def build_symbol_vis_graph(
+  gdb: sqlite.SqliteDb,
+  target: String,
+  hops: I32,
+  repo_filter: String,
+  limit: I64
+) -> Result[VisGraph, String]
+  effective_hops = hops
+  if effective_hops < 1 effective_hops = 1 end
+  if effective_hops > 3 effective_hops = 3 end
+  cap = limit
+  if cap < 8 cap = 8 end
+  if cap > 42 cap = 42 end
+
+  er = query.explore_symbol(gdb, target, effective_hops, repo_filter, false, 8)?
+  vg = VisGraph.new("sightline: #{target}", "", target)
+  idx_map = map.StrIntMap.new()
+  seen_edges = map.StrIntMap.new()
+
+  if er.hits.len == 0
+    vg.summary = "no matching symbol in graph"
+    return Result[VisGraph, String].ok(vg)
+  end
+
+  top = er.hits[0]
+  sub0 = "[#{top.repo_name}] #{top.kind}  #{top.rel_path}:#{top.line_start}"
+  focus_idx = add_vis_node(vg, idx_map, top.qual_name, top.name, sub0, top.kind, top.repo_name, 0, true)
+
+  # Add same-name sibling definitions (up to 2 additional nodes) in center column
+  hi: Usize = 1
+  while hi < er.hits.len and vg.nodes.len < 3
+    sh = er.hits[hi]
+    if sh.name == top.name
+      ssub = "[#{sh.repo_name}] #{sh.kind}  #{sh.rel_path}:#{sh.line_start}"
+      _ = add_vis_node(vg, idx_map, sh.qual_name, sh.name, ssub, sh.kind, sh.repo_name, 0, true)
+    end
+    hi += 1
+  end
+
+  # Upstream blast radius & direct callers (left columns: -1, -2, -3)
+  max_side = (cap / 2).to_usize
+  if max_side < 6 max_side = 6 end
+
+  ci: Usize = 0
+  while ci < er.callers.len and ci < max_side
+    c = er.callers[ci]
+    csub = "[#{c.repo_name}] #{c.kind}  #{c.rel_path}:#{c.line}"
+    c_idx = add_vis_node(vg, idx_map, c.qual_name, c.name, csub, c.kind, c.repo_name, -1, false)
+    add_vis_edge(vg, seen_edges, c_idx, focus_idx, c.edge_kind)
+    ci += 1
+  end
+
+  bi: Usize = 0
+  while bi < er.blast.len and vg.nodes.len.to_i64 < cap
+    b = er.blast[bi]
+    if b.hop >= 2
+      layer = -(b.hop)
+      if layer < -3 layer = -3 end
+      bsub = "[#{b.repo_name}] #{b.kind}  #{b.rel_path}:#{b.line_start}"
+      b_idx = add_vis_node(vg, idx_map, b.qual_name, b.name, bsub, b.kind, b.repo_name, layer, false)
+      via_ex = idx_map.get(b.via_qual)
+      if via_ex != nil
+        add_vis_edge(vg, seen_edges, b_idx, via_ex.to_usize, b.edge_kind)
+      else
+        add_vis_edge(vg, seen_edges, b_idx, focus_idx, b.edge_kind)
+      end
+    end
+    bi += 1
+  end
+
+  # Direct callees / imports / references (right column: +1)
+  di: Usize = 0
+  added_down: Usize = 0
+  while di < er.callees.len and added_down < max_side and vg.nodes.len.to_i64 < cap
+    d = er.callees[di]
+    drepo = d.repo_name
+    if drepo.len == 0
+      drepo = "ext"
+    end
+    dkind = d.kind
+    if dkind.len == 0
+      dkind = "symbol"
+    end
+    dsub = "[#{drepo}] #{dkind}"
+    if d.rel_path.len > 0
+      dsub = "#{dsub}  #{d.rel_path}"
+    end
+    d_idx = add_vis_node(vg, idx_map, d.qual_name, d.name, dsub, dkind, drepo, 1, false)
+    add_vis_edge(vg, seen_edges, focus_idx, d_idx, d.edge_kind)
+    added_down += 1
+    di += 1
+  end
+
+  vg.summary = "#{vg.nodes.len} nodes  |  #{vg.edges.len} edges  |  hops=#{effective_hops}"
+  Result[VisGraph, String].ok(vg)
+end
+
+def build_repo_overview_graph(
+  gdb: sqlite.SqliteDb,
+  repo_filter: String,
+  limit: I64
+) -> Result[VisGraph, String]
+  cap = limit
+  if cap < 8 cap = 8 end
+  if cap > 32 cap = 32 end
+
+  title = "sightline: workspace module graph"
+  slug = "workspace_overview"
+  if repo_filter.len > 0
+    title = "sightline: #{repo_filter} module graph"
+    slug = "#{repo_filter}_overview"
+  end
+  vg = VisGraph.new(title, "", slug)
+  idx_map = map.StrIntMap.new()
+  seen_edges = map.StrIntMap.new()
+
+  # Collect top connected files using indexed degree counts
+  st = gdb.prepare(
+    "SELECT fn.id, r.name, fn.rel_path, " + \
+    "  (SELECT COUNT(*) FROM edges e JOIN nodes sn ON sn.id = e.src_node_id WHERE sn.file_id = fn.file_id AND e.kind != 'contains') + " + \
+    "  (SELECT COUNT(*) FROM edges e JOIN nodes dn ON dn.id = e.dst_node_id WHERE dn.file_id = fn.file_id AND e.kind != 'contains') AS deg " + \
+    "FROM nodes fn " + \
+    "JOIN repos r ON r.id = fn.repo_id " + \
+    "WHERE fn.kind = 'file' AND (?1 = '' OR r.name = ?1) " + \
+    "ORDER BY deg DESC, r.name ASC, fn.rel_path ASC " + \
+    "LIMIT ?2;"
+  )?
+  defer st.finalize()
+  _ = st.bind_text(1, repo_filter)?
+  _ = st.bind_i64(2, cap)?
+
+  fids = Array[I64].new()
+  in_cnts = Array[I32].new()
+  out_cnts = Array[I32].new()
+  file_qual_list = Array[String].new()
+
+  while st.step()?
+    fid = st.col_i64(0)
+    rname = st.col_text(1)
+    rp = st.col_text(2)
+    bname = util.basename_str(rp)
+    label = bname
+    if bname == "lib.hln" or bname == "main.hln" or bname == "mod.hln" or bname == "index.hln"
+      slash_idx = str.index_of(rp, "/")
+      if slash_idx != nil
+        if slash_idx > 0
+          pkg = rp.slice(0, slash_idx).to_string
+          label = "#{pkg}/#{bname}"
+        end
+      end
+    end
+    fq = "#{rname}:#{rp}"
+    _ = add_vis_node(vg, idx_map, fq, label, "[#{rname}] #{rp}", "file", rname, 0, false)
+    fids.push(fid)
+    in_cnts.push(0)
+    out_cnts.push(0)
+    file_qual_list.push(fq)
+  end
+
+  if vg.nodes.len == 0
+    vg.summary = "no indexed files found"
+    return Result[VisGraph, String].ok(vg)
+  end
+
+  # Pull file->file import/call dependencies among the top nodes
+  est = gdb.prepare(
+    "SELECT DISTINCT sr.name || ':' || sn.rel_path, dr.name || ':' || dn.rel_path, e.kind " + \
+    "FROM edges e " + \
+    "JOIN nodes sn ON sn.id = e.src_node_id " + \
+    "JOIN repos sr ON sr.id = sn.repo_id " + \
+    "JOIN nodes dn ON dn.id = e.dst_node_id " + \
+    "JOIN repos dr ON dr.id = dn.repo_id " + \
+    "WHERE e.resolved = 1 AND e.kind != 'contains' AND sn.file_id != dn.file_id " + \
+    "AND (?1 = '' OR sr.name = ?1 OR dr.name = ?1) " + \
+    "LIMIT 400;"
+  )?
+  defer est.finalize()
+  _ = est.bind_text(1, repo_filter)?
+  while est.step()?
+    sq = est.col_text(0)
+    dq = est.col_text(1)
+    ek = est.col_text(2)
+    si = idx_map.get(sq)
+    di = idx_map.get(dq)
+    if si != nil and di != nil
+      sidx = si.to_usize
+      didx = di.to_usize
+      if vg.edges.len < 96
+        add_vis_edge(vg, seen_edges, sidx, didx, ek)
+        out_cnts[sidx] = out_cnts[sidx] + 1
+        in_cnts[didx] = in_cnts[didx] + 1
+      end
+    end
+  end
+
+  # Assign topological columns based on in_degree vs out_degree balance
+  ni: Usize = 0
+  while ni < vg.nodes.len
+    indeg = in_cnts[ni]
+    outdeg = out_cnts[ni]
+    if indeg == 0 and outdeg > 0
+      vg.nodes[ni].layer = -1
+    elsif outdeg == 0 and indeg > 0
+      vg.nodes[ni].layer = 2
+    elsif indeg > outdeg * 2
+      vg.nodes[ni].layer = 1
+      vg.nodes[ni].is_focus = true
+    else
+      vg.nodes[ni].layer = 0
+    end
+    ni += 1
+  end
+
+  _ = fids
+  _ = file_qual_list
+  vg.summary = "#{vg.nodes.len} modules  |  #{vg.edges.len} edges"
+  Result[VisGraph, String].ok(vg)
+end
+
+def layout_vis_graph(vg: VisGraph) -> Void
+  if vg.nodes.len == 0
+    vg.width = 960
+    vg.height = 420
+    return
+  end
+
+  # Normalize active layers into compact columns 0..num_cols-1
+  min_l: I32 = 999
+  max_l: I32 = -999
+  i: Usize = 0
+  while i < vg.nodes.len
+    l = vg.nodes[i].layer
+    if l < min_l min_l = l end
+    if l > max_l max_l = l end
+    i += 1
+  end
+
+  # Map only non-empty layers to compact column slots
+  col_layers = Array[I32].new()
+  cur_l = min_l
+  while cur_l <= max_l
+    has_any = false
+    j: Usize = 0
+    while j < vg.nodes.len
+      if vg.nodes[j].layer == cur_l
+        has_any = true
+        break
+      end
+      j += 1
+    end
+    if has_any
+      col_layers.push(cur_l)
+    end
+    cur_l += 1
+  end
+
+  col_counts = Array[I32].new()
+  ci: Usize = 0
+  while ci < col_layers.len
+    col_counts.push(0)
+    ci += 1
+  end
+
+  ni: Usize = 0
+  while ni < vg.nodes.len
+    c_slot: I32 = 0
+    ci2: Usize = 0
+    while ci2 < col_layers.len
+      if col_layers[ci2] == vg.nodes[ni].layer
+        c_slot = ci2.to_i32
+        break
+      end
+      ci2 += 1
+    end
+    vg.nodes[ni].col_idx = c_slot
+    col_counts[c_slot.to_usize] = col_counts[c_slot.to_usize] + 1
+    ni += 1
+  end
+
+  max_rows: I32 = 1
+  ri: Usize = 0
+  while ri < col_counts.len
+    if col_counts[ri] > max_rows
+      max_rows = col_counts[ri]
+    end
+    ri += 1
+  end
+
+  card_w: I32 = 286
+  card_h: I32 = 60
+  col_gap: I32 = 104
+  row_gap: I32 = 20
+  pad_x: I32 = 52
+  hdr_h: I32 = 92
+  ftr_h: I32 = 56
+
+  num_cols = col_layers.len.to_i32
+  total_w = pad_x * 2 + num_cols * card_w + (num_cols - 1) * col_gap
+  if total_w < 1040 total_w = 1040 end
+  col_span_h = max_rows * card_h + (max_rows - 1) * row_gap
+  total_h = hdr_h + col_span_h + ftr_h
+  if total_h < 560 total_h = 560 end
+
+  # Center horizontally if canvas grew to minimum width
+  content_w = num_cols * card_w + (num_cols - 1) * col_gap
+  left_x = (total_w - content_w) / 2
+  avail_h = total_h - hdr_h - ftr_h
+
+  # Place nodes cleanly per column (vertically centered in each column)
+  col_seen = Array[I32].new()
+  ck: Usize = 0
+  while ck < col_layers.len
+    col_seen.push(0)
+    ck += 1
+  end
+
+  nk: Usize = 0
+  while nk < vg.nodes.len
+    c = vg.nodes[nk].col_idx.to_usize
+    row = col_seen[c]
+    col_seen[c] = row + 1
+    cnt = col_counts[c]
+    this_h = cnt * card_h + (cnt - 1) * row_gap
+    top_y = hdr_h + (avail_h - this_h) / 2
+    vg.nodes[nk].w = card_w
+    vg.nodes[nk].h = card_h
+    vg.nodes[nk].x = left_x + c.to_i32 * (card_w + col_gap)
+    vg.nodes[nk].y = top_y + row * (card_h + row_gap)
+    nk += 1
+  end
+
+  vg.width = total_w
+  vg.height = total_h
+end
+
+priv def kind_accent_rgb(kind: String, is_focus: Bool) -> Array[U8]
+  if is_focus
+    return [255.to_u8, 77.to_u8, 109.to_u8]
+  elsif kind == "fn" or kind == "method"
+    return [56.to_u8, 189.to_u8, 248.to_u8]
+  elsif kind == "struct" or kind == "class" or kind == "enum" or kind == "union" or kind == "interface" or kind == "type"
+    return [167.to_u8, 139.to_u8, 250.to_u8]
+  elsif kind == "file"
+    return [251.to_u8, 191.to_u8, 36.to_u8]
+  end
+  [52.to_u8, 211.to_u8, 153.to_u8]
+end
+
+priv def kind_hex(kind: String, is_focus: Bool) -> String
+  if is_focus return "#ff4d6d" end
+  if kind == "fn" or kind == "method" return "#38bdf8" end
+  if kind == "struct" or kind == "class" or kind == "enum" or kind == "union" or kind == "interface" or kind == "type" return "#a78bfa" end
+  if kind == "file" return "#fbbf24" end
+  "#34d399"
+end
+
+priv def edge_rgb(ek: String) -> Array[U8]
+  if ek == "imports" return [251.to_u8, 191.to_u8, 36.to_u8] end
+  if ek == "references" return [167.to_u8, 139.to_u8, 250.to_u8] end
+  if ek == "implements" or ek == "extends" return [52.to_u8, 211.to_u8, 153.to_u8] end
+  [56.to_u8, 189.to_u8, 248.to_u8]
+end
+
+priv def edge_hex(ek: String) -> String
+  if ek == "imports" return "#fbbf24" end
+  if ek == "references" return "#a78bfa" end
+  if ek == "implements" or ek == "extends" return "#34d399" end
+  "#38bdf8"
+end
+
+# ---------------------------------------------------------------------------
+# PNG Software Rasterizer + Zero-Dep Zlib/CRC32 Encoder
+# ---------------------------------------------------------------------------
+
+priv class PngCanvas
+  w: I32
+  h: I32
+  px: Slice[U8]
+
+  def initialize(@w: I32, @h: I32, @px: Slice[U8])
+  end
+
+  def fill(r: U8, g: U8, b: U8) -> Void
+    tot = (@w * @h * 4).to_usize
+    i: Usize = 0
+    while i < tot
+      @px[i] = r
+      @px[i + 1] = g
+      @px[i + 2] = b
+      @px[i + 3] = 255
+      i += 4
+    end
+  end
+
+  def blend_px(x: I32, y: I32, r: U8, g: U8, b: U8, a: U8) -> Void
+    if x < 0 or y < 0 or x >= @w or y >= @h
+      return
+    end
+    off = ((y * @w + x) * 4).to_usize
+    if a == 255
+      @px[off] = r
+      @px[off + 1] = g
+      @px[off + 2] = b
+      @px[off + 3] = 255
+      return
+    end
+    if a == 0 return end
+    ia = a.to_i32
+    inv = 255 - ia
+    or_v = @px[off].to_i32
+    og_v = @px[off + 1].to_i32
+    ob_v = @px[off + 2].to_i32
+    @px[off] = ((r.to_i32 * ia + or_v * inv) / 255).to_u8
+    @px[off + 1] = ((g.to_i32 * ia + og_v * inv) / 255).to_u8
+    @px[off + 2] = ((b.to_i32 * ia + ob_v * inv) / 255).to_u8
+    @px[off + 3] = 255
+  end
+
+  def fill_rect(x: I32, y: I32, rw: I32, rh: I32, r: U8, g: U8, b: U8, a: U8) -> Void
+    x0 = clamp_i32(x, 0, @w)
+    y0 = clamp_i32(y, 0, @h)
+    x1 = clamp_i32(x + rw, 0, @w)
+    y1 = clamp_i32(y + rh, 0, @h)
+    cy = y0
+    while cy < y1
+      cx = x0
+      while cx < x1
+        self.blend_px(cx, cy, r, g, b, a)
+        cx += 1
+      end
+      cy += 1
+    end
+  end
+
+  def stroke_rect(x: I32, y: I32, rw: I32, rh: I32, thick: I32, r: U8, g: U8, b: U8, a: U8) -> Void
+    self.fill_rect(x, y, rw, thick, r, g, b, a)
+    self.fill_rect(x, y + rh - thick, rw, thick, r, g, b, a)
+    self.fill_rect(x, y, thick, rh, r, g, b, a)
+    self.fill_rect(x + rw - thick, y, thick, rh, r, g, b, a)
+  end
+
+  def fill_round_rect(x: I32, y: I32, rw: I32, rh: I32, rad: I32, r: U8, g: U8, b: U8, a: U8) -> Void
+    rr = rad
+    if rr < 0 rr = 0 end
+    x0 = clamp_i32(x, 0, @w)
+    y0 = clamp_i32(y, 0, @h)
+    x1 = clamp_i32(x + rw, 0, @w)
+    y1 = clamp_i32(y + rh, 0, @h)
+    r2 = rr * rr
+    cy = y0
+    while cy < y1
+      dy: I32 = 0
+      if cy < y + rr
+        dy = (y + rr) - cy
+      elsif cy >= y + rh - rr
+        dy = cy - (y + rh - rr - 1)
+      end
+      cx = x0
+      while cx < x1
+        if dy > 0
+          dx: I32 = 0
+          if cx < x + rr
+            dx = (x + rr) - cx
+          elsif cx >= x + rw - rr
+            dx = cx - (x + rw - rr - 1)
+          end
+          if dx > 0 and (dx * dx + dy * dy) > r2
+            cx += 1
+            next
+          end
+        end
+        self.blend_px(cx, cy, r, g, b, a)
+        cx += 1
+      end
+      cy += 1
+    end
+  end
+
+  def draw_disc_soft(cx_f: F64, cy_f: F64, r_px: F64, r: U8, g: U8, b: U8, alpha: F64) -> Void
+    ix0 = (cx_f - r_px - 1.0).to_i32
+    iy0 = (cy_f - r_px - 1.0).to_i32
+    ix1 = (cx_f + r_px + 1.0).to_i32
+    iy1 = (cy_f + r_px + 1.0).to_i32
+    cy = iy0
+    while cy <= iy1
+      dy = cy.to_f64 - cy_f
+      cx = ix0
+      while cx <= ix1
+        dx = cx.to_f64 - cx_f
+        d2 = dx * dx + dy * dy
+        if d2 <= r_px * r_px
+          cov = 1.0 - (d2 / (r_px * r_px)) * 0.45
+          a = clamp_i32((alpha * cov * 255.0).to_i32, 0, 255).to_u8
+          self.blend_px(cx, cy, r, g, b, a)
+        end
+        cx += 1
+      end
+      cy += 1
+    end
+  end
+
+  def draw_cubic_bezier(
+    x0: I32, y0: I32,
+    cx1: I32, cy1: I32,
+    cx2: I32, cy2: I32,
+    x3: I32, y3: I32,
+    r: U8, g: U8, b: U8
+  ) -> Void
+    steps: I32 = 96
+    s: I32 = 0
+    while s <= steps
+      t = s.to_f64 / steps.to_f64
+      u = 1.0 - t
+      u2 = u * u
+      t2 = t * t
+      px = u2 * u * x0.to_f64 + 3.0 * u2 * t * cx1.to_f64 + 3.0 * u * t2 * cx2.to_f64 + t2 * t * x3.to_f64
+      py = u2 * u * y0.to_f64 + 3.0 * u2 * t * cy1.to_f64 + 3.0 * u * t2 * cy2.to_f64 + t2 * t * y3.to_f64
+      self.draw_disc_soft(px, py, 1.5, r, g, b, 0.85)
+      s += 1
+    end
+    # Arrowhead pointing cleanly right or left depending on direction
+    dir_x: I32 = 1
+    if x3 < cx2 dir_x = -1 end
+    self.fill_rect(x3 - dir_x * 6, y3 - 2, 3, 5, r, g, b, 235)
+    self.fill_rect(x3 - dir_x * 9, y3 - 4, 3, 9, r, g, b, 220)
+  end
+
+  def draw_text(x: I32, y: I32, txt: String, scale: I32, r: U8, g: U8, b: U8) -> Void
+    cur_x = x
+    ti: Usize = 0
+    while ti < txt.len
+      bits = font5x7.glyph_bits(txt[ti])
+      row: I32 = 0
+      while row < 7
+        row_bits = (bits >> (row * 5).to_u64) & 31
+        col: I32 = 0
+        while col < 5
+          bit = (row_bits >> (4 - col).to_u64) & 1
+          if bit != 0
+            self.fill_rect(cur_x + col * scale, y + row * scale, scale, scale, r, g, b, 255)
+          end
+          col += 1
+        end
+        row += 1
+      end
+      cur_x += 6 * scale
+      ti += 1
+    end
+  end
+end
+
+priv def push_u32_be(out: Array[U8], v: U32) -> Void
+  out.push(((v >> 24) & 255).to_u8)
+  out.push(((v >> 16) & 255).to_u8)
+  out.push(((v >> 8) & 255).to_u8)
+  out.push((v & 255).to_u8)
+end
+
+priv def write_png_chunk(out: Array[U8], tag: String, payload: Slice[U8]) -> Void
+  push_u32_be(out, payload.len.to_u32)
+  buf = Array[U8].new()
+  ti: Usize = 0
+  while ti < 4 and ti < tag.len
+    buf.push(tag[ti])
+    out.push(tag[ti])
+    ti += 1
+  end
+  pi: Usize = 0
+  while pi < payload.len
+    b = payload[pi]
+    buf.push(b)
+    out.push(b)
+    pi += 1
+  end
+  crc = crc32.checksum(buf.as_slice)
+  push_u32_be(out, crc)
+end
+
+def render_png_bytes(vg: VisGraph) -> Array[U8]
+  w = vg.width
+  h = vg.height
+  px_len = (w * h * 4).to_usize
+  px = Heap.alloc_slice[U8](px_len)
+  defer Heap.free_slice(px)
+
+  cv = PngCanvas.new(w, h, px)
+  cv.fill(13, 17, 23) # #0d1117
+
+  # Subtle background dot/grid lines every 32 px
+  gx: I32 = 32
+  while gx < w
+    cv.fill_rect(gx, 0, 1, h, 22, 27, 34, 170)
+    gx += 32
+  end
+  gy: I32 = 64
+  while gy < h
+    cv.fill_rect(0, gy, w, 1, 22, 27, 34, 170)
+    gy += 32
+  end
+
+  # Top header bar
+  cv.fill_rect(0, 0, w, 64, 22, 27, 34, 255)
+  cv.fill_rect(0, 64, w, 2, 48, 54, 61, 255)
+  cv.draw_text(28, 16, trim_ellipsis(vg.title, 72), 2, 240, 246, 252)
+  cv.draw_text(28, 40, trim_ellipsis(vg.summary, 96), 2, 139, 148, 158)
+
+  # Draw edges behind cards
+  ei: Usize = 0
+  while ei < vg.edges.len
+    e = vg.edges[ei]
+    src = vg.nodes[e.from_idx]
+    dst = vg.nodes[e.to_idx]
+    ec = edge_rgb(e.kind)
+
+    x0 = src.x + src.w
+    y0 = src.y + src.h / 2
+    x3 = dst.x
+    y3 = dst.y + dst.h / 2
+    if src.x > dst.x
+      x0 = src.x
+      x3 = dst.x + dst.w
+    elsif src.x == dst.x
+      x0 = src.x + src.w
+      x3 = dst.x + dst.w
+      cx_same = x0 + 56
+      cv.draw_cubic_bezier(x0, y0, cx_same, y0, cx_same, y3, x3, y3, ec[0], ec[1], ec[2])
+      ei += 1
+      next
+    end
+    dx = abs_i32(x3 - x0) / 2
+    if dx < 44 dx = 44 end
+    cx1 = x0 + dx
+    cx2 = x3 - dx
+    if x3 < x0
+      cx1 = x0 - dx
+      cx2 = x3 + dx
+    end
+    cv.draw_cubic_bezier(x0, y0, cx1, y0, cx2, y3, x3, y3, ec[0], ec[1], ec[2])
+    ei += 1
+  end
+
+  # Draw rounded node cards + shadows + 2x text
+  ni: Usize = 0
+  while ni < vg.nodes.len
+    nd = vg.nodes[ni]
+    ac = kind_accent_rgb(nd.kind, nd.is_focus)
+    cv.fill_round_rect(nd.x + 4, nd.y + 5, nd.w, nd.h, 8, 5, 7, 11, 150)
+    cv.fill_round_rect(nd.x, nd.y, nd.w, nd.h, 8, 22, 27, 34, 255)
+    if nd.is_focus
+      cv.stroke_rect(nd.x, nd.y, nd.w, nd.h, 2, ac[0], ac[1], ac[2], 240)
+    else
+      cv.stroke_rect(nd.x, nd.y, nd.w, nd.h, 1, 48, 54, 61, 255)
+    end
+    cv.fill_rect(nd.x + 1, nd.y + 6, 5, nd.h - 12, ac[0], ac[1], ac[2], 255)
+    cv.draw_text(nd.x + 14, nd.y + 12, trim_ellipsis(nd.label, 21), 2, 240, 246, 252)
+    cv.draw_text(nd.x + 14, nd.y + 38, trim_ellipsis(nd.subtitle, 41), 1, 139, 148, 158)
+    ni += 1
+  end
+
+  # Footer legend bar
+  fy = h - 40
+  cv.fill_rect(0, fy, w, 40, 22, 27, 34, 255)
+  cv.fill_rect(0, fy, w, 1, 48, 54, 61, 255)
+  cv.fill_rect(28, fy + 14, 12, 12, 255, 77, 109, 255)
+  cv.draw_text(46, fy + 16, "FOCUS", 1, 210, 218, 226)
+  cv.fill_rect(108, fy + 14, 12, 12, 56, 189, 248, 255)
+  cv.draw_text(126, fy + 16, "CALLS / FN", 1, 210, 218, 226)
+  cv.fill_rect(224, fy + 14, 12, 12, 251, 191, 36, 255)
+  cv.draw_text(242, fy + 16, "IMPORTS / FILE", 1, 210, 218, 226)
+  cv.fill_rect(364, fy + 14, 12, 12, 167, 139, 250, 255)
+  cv.draw_text(382, fy + 16, "TYPE / REFS", 1, 210, 218, 226)
+  cv.fill_rect(488, fy + 14, 12, 12, 52, 211, 153, 255)
+  cv.draw_text(506, fy + 16, "IMPLEMENTS / EXTENDS", 1, 210, 218, 226)
+
+  # Build PNG raw scanlines (filter=0 per row)
+  stride = (1 + w * 4).to_usize
+  raw_len = h.to_usize * stride
+  raw = Heap.alloc_slice[U8](raw_len)
+  defer Heap.free_slice(raw)
+
+  ry: I32 = 0
+  while ry < h
+    dst_row = ry.to_usize * stride
+    src_row = (ry * w * 4).to_usize
+    raw[dst_row] = 0
+    bx: Usize = 0
+    row_bytes = (w * 4).to_usize
+    while bx < row_bytes
+      raw[dst_row + 1 + bx] = px[src_row + bx]
+      bx += 1
+    end
+    ry += 1
+  end
+
+  adler = adler32.checksum(raw)
+  defl = flate.compress_fixed(raw)
+
+  zstream = Array[U8].new()
+  zstream.push(0x78.to_u8)
+  zstream.push(0x01.to_u8)
+  zi: Usize = 0
+  while zi < defl.len
+    zstream.push(defl[zi])
+    zi += 1
+  end
+  push_u32_be(zstream, adler)
+
+  ihdr = Array[U8].new()
+  push_u32_be(ihdr, w.to_u32)
+  push_u32_be(ihdr, h.to_u32)
+  ihdr.push(8.to_u8) # bit depth
+  ihdr.push(6.to_u8) # RGBA
+  ihdr.push(0.to_u8)
+  ihdr.push(0.to_u8)
+  ihdr.push(0.to_u8)
+
+  png = Array[U8].new()
+  png.push(137.to_u8); png.push(80.to_u8); png.push(78.to_u8); png.push(71.to_u8)
+  png.push(13.to_u8); png.push(10.to_u8); png.push(26.to_u8); png.push(10.to_u8)
+  write_png_chunk(png, "IHDR", ihdr.as_slice)
+  write_png_chunk(png, "IDAT", zstream.as_slice)
+  empty_sl = Array[U8].new()
+  write_png_chunk(png, "IEND", empty_sl.as_slice)
+  png
+end
+
+# ---------------------------------------------------------------------------
+# Vector SVG / Interactive HTML / DOT / Mermaid Renderers
+# ---------------------------------------------------------------------------
+
+priv def xml_esc(s: String) -> String
+  bb = io.ByteBuf.new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '&' bb.write_str("&amp;")
+    elsif c == '<' bb.write_str("&lt;")
+    elsif c == '>' bb.write_str("&gt;")
+    elsif c == '"' bb.write_str("&quot;")
+    else bb.write_byte(c)
+    end
+    i += 1
+  end
+  bb.to_string()
+end
+
+def render_svg_string(vg: VisGraph) -> String
+  bb = io.ByteBuf.new()
+  bb.write_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 #{vg.width} #{vg.height}\" width=\"#{vg.width}\" height=\"#{vg.height}\" style=\"background:#0d1117;font-family:ui-monospace,SFMono-Regular,Menlo,monospace\">\n")
+  bb.write_str("  <defs>\n")
+  bb.write_str("    <pattern id=\"grid\" width=\"32\" height=\"32\" patternUnits=\"userSpaceOnUse\"><path d=\"M 32 0 L 0 0 0 32\" fill=\"none\" stroke=\"#161b22\" stroke-width=\"1\"/></pattern>\n")
+  bb.write_str("    <marker id=\"arr-calls\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#38bdf8\"/></marker>\n")
+  bb.write_str("    <marker id=\"arr-imports\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#fbbf24\"/></marker>\n")
+  bb.write_str("    <marker id=\"arr-references\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#a78bfa\"/></marker>\n")
+  bb.write_str("    <marker id=\"arr-implements\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#34d399\"/></marker>\n")
+  bb.write_str("  </defs>\n")
+  bb.write_str("  <rect width=\"100%\" height=\"100%\" fill=\"#0d1117\"/><rect width=\"100%\" height=\"100%\" fill=\"url(#grid)\"/>\n")
+  bb.write_str("  <rect x=\"0\" y=\"0\" width=\"#{vg.width}\" height=\"64\" fill=\"#161b22\"/><line x1=\"0\" y1=\"64\" x2=\"#{vg.width}\" y2=\"64\" stroke=\"#30363d\" stroke-width=\"2\"/>\n")
+  bb.write_str("  <text x=\"28\" y=\"28\" fill=\"#f0f6fc\" font-size=\"18\" font-weight=\"700\">#{xml_esc(vg.title)}</text>\n")
+  bb.write_str("  <text x=\"28\" y=\"50\" fill=\"#8b949e\" font-size=\"12\">#{xml_esc(vg.summary)}</text>\n")
+
+  ei: Usize = 0
+  while ei < vg.edges.len
+    e = vg.edges[ei]
+    src = vg.nodes[e.from_idx]
+    dst = vg.nodes[e.to_idx]
+    col = edge_hex(e.kind)
+    mk = "arr-calls"
+    if e.kind == "imports" mk = "arr-imports"
+    elsif e.kind == "references" mk = "arr-references"
+    elsif e.kind == "implements" or e.kind == "extends" mk = "arr-implements"
+    end
+
+    x0 = src.x + src.w
+    y0 = src.y + src.h / 2
+    x3 = dst.x
+    y3 = dst.y + dst.h / 2
+    if src.x > dst.x
+      x0 = src.x
+      x3 = dst.x + dst.w
+    end
+    dx = abs_i32(x3 - x0) / 2
+    if dx < 44 dx = 44 end
+    cx1 = x0 + dx
+    cx2 = x3 - dx
+    if x3 < x0
+      cx1 = x0 - dx
+      cx2 = x3 + dx
+    elsif src.x == dst.x
+      x0 = src.x + src.w
+      x3 = dst.x + dst.w
+      cx1 = x0 + 56
+      cx2 = x0 + 56
+    end
+    bb.write_str("  <path class=\"edge\" data-src=\"#{e.from_idx}\" data-dst=\"#{e.to_idx}\" d=\"M #{x0} #{y0} C #{cx1} #{y0}, #{cx2} #{y3}, #{x3} #{y3}\" fill=\"none\" stroke=\"#{col}\" stroke-opacity=\"0.78\" stroke-width=\"2\" marker-end=\"url(##{mk})\"/>\n")
+    ei += 1
+  end
+
+  ni: Usize = 0
+  while ni < vg.nodes.len
+    nd = vg.nodes[ni]
+    acc = kind_hex(nd.kind, nd.is_focus)
+    bw = "1"
+    bc = "#30363d"
+    if nd.is_focus
+      bw = "2"
+      bc = acc
+    end
+    bb.write_str("  <g class=\"node\" data-id=\"#{ni}\" data-label=\"#{xml_esc(str.to_lower(nd.label))}\">\n")
+    bb.write_str("    <title>#{xml_esc(nd.qual_name)}</title>\n")
+    bb.write_str("    <rect x=\"#{nd.x + 3}\" y=\"#{nd.y + 4}\" width=\"#{nd.w}\" height=\"#{nd.h}\" rx=\"8\" fill=\"#010409\" fill-opacity=\"0.55\"/>\n")
+    bb.write_str("    <rect x=\"#{nd.x}\" y=\"#{nd.y}\" width=\"#{nd.w}\" height=\"#{nd.h}\" rx=\"8\" fill=\"#161b22\" stroke=\"#{bc}\" stroke-width=\"#{bw}\"/>\n")
+    bb.write_str("    <rect x=\"#{nd.x + 1}\" y=\"#{nd.y + 6}\" width=\"5\" height=\"#{nd.h - 12}\" rx=\"2\" fill=\"#{acc}\"/>\n")
+    bb.write_str("    <text x=\"#{nd.x + 14}\" y=\"#{nd.y + 26}\" fill=\"#f0f6fc\" font-size=\"14\" font-weight=\"700\">#{xml_esc(trim_ellipsis(nd.label, 25))}</text>\n")
+    bb.write_str("    <text x=\"#{nd.x + 14}\" y=\"#{nd.y + 47}\" fill=\"#8b949e\" font-size=\"11\">#{xml_esc(trim_ellipsis(nd.subtitle, 39))}</text>\n")
+    bb.write_str("  </g>\n")
+    ni += 1
+  end
+
+  fy = vg.height - 40
+  bb.write_str("  <rect x=\"0\" y=\"#{fy}\" width=\"#{vg.width}\" height=\"40\" fill=\"#161b22\"/><line x1=\"0\" y1=\"#{fy}\" x2=\"#{vg.width}\" y2=\"#{fy}\" stroke=\"#30363d\"/>\n")
+  bb.write_str("  <text x=\"28\" y=\"#{fy + 24}\" fill=\"#8b949e\" font-size=\"12\">Colors: focus (#ff4d6d) | calls/fn (#38bdf8) | imports/file (#fbbf24) | types (#a78bfa) | implements (#34d399)</text>\n")
+  bb.write_str("</svg>\n")
+  bb.to_string()
+end
+
+def render_html_string(vg: VisGraph) -> String
+  svg = render_svg_string(vg)
+  bb = io.ByteBuf.new()
+  bb.write_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n")
+  bb.write_str("<title>#{xml_esc(vg.title)}</title>\n")
+  bb.write_str("<style>body{margin:0;background:#0d1117;color:#f0f6fc;font-family:system-ui,sans-serif;overflow:hidden}")
+  bb.write_str(".bar{position:fixed;top:10px;right:14px;z-index:10;display:flex;gap:8px;background:#161b22ee;border:1px solid #30363d;padding:6px 10px;border-radius:8px}")
+  bb.write_str(".bar input{background:#0d1117;color:#f0f6fc;border:1px solid #30363d;border-radius:6px;padding:4px 8px;outline:none}")
+  bb.write_str(".bar button{background:#21262d;color:#f0f6fc;border:1px solid #30363d;border-radius:6px;padding:4px 10px;cursor:pointer}")
+  bb.write_str("#stage{width:100vw;height:100vh;display:flex;align-items:center;justify-content:center;cursor:grab}svg{width:96vw;height:94vh;transform-origin:center center}</style></head><body>\n")
+  bb.write_str("<div class=\"bar\"><input id=\"q\" placeholder=\"Highlight symbol...\"/><button id=\"rst\">Reset View</button></div>\n")
+  bb.write_str("<div id=\"stage\">#{svg}</div>\n")
+  bb.write_str("<script>const st=document.getElementById('stage'),svg=st.querySelector('svg'),q=document.getElementById('q');let sc=1,tx=0,ty=0,drag=false,sx=0,sy=0;")
+  bb.write_str("function ap(){svg.style.transform='translate('+tx+'px,'+ty+'px) scale('+sc+')';}")
+  bb.write_str("st.addEventListener('wheel',e=>{e.preventDefault();sc=Math.min(5,Math.max(0.25,sc*(e.deltaY<0?1.12:0.89)));ap();});")
+  bb.write_str("st.addEventListener('mousedown',e=>{drag=true;sx=e.clientX-tx;sy=e.clientY-ty;});window.addEventListener('mouseup',()=>drag=false);")
+  bb.write_str("window.addEventListener('mousemove',e=>{if(!drag)return;tx=e.clientX-sx;ty=e.clientY-sy;ap();});")
+  bb.write_str("document.getElementById('rst').onclick=()=>{sc=1;tx=0;ty=0;ap();q.value='';q.dispatchEvent(new Event('input'));};")
+  bb.write_str("q.addEventListener('input',()=>{const v=q.value.trim().toLowerCase();document.querySelectorAll('.node').forEach(n=>{const m=!v||n.dataset.label.includes(v);n.style.opacity=m?'1':'0.18';});});")
+  bb.write_str("</script></body></html>\n")
+  bb.to_string()
+end
+
+priv def dot_esc(s: String) -> String
+  bb = io.ByteBuf.new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '\\'
+      bb.write_str("\\\\")
+    elsif c == '"'
+      bb.write_str("\\\"")
+    elsif c == '\n' or c == '\r'
+      bb.write_byte(' ')
+    else
+      bb.write_byte(c)
+    end
+    i += 1
+  end
+  bb.to_string()
+end
+
+priv def mmd_esc(s: String) -> String
+  bb = io.ByteBuf.new()
+  i: Usize = 0
+  while i < s.len
+    c = s[i]
+    if c == '"' or c == '\n' or c == '\r'
+      bb.write_byte(39)
+    else
+      bb.write_byte(c)
+    end
+    i += 1
+  end
+  bb.to_string()
+end
+
+def render_dot_string(vg: VisGraph) -> String
+  bb = io.ByteBuf.new()
+  bb.write_str("digraph sightline {\n  rankdir=LR;\n  bgcolor=\"#0d1117\";\n")
+  bb.write_str("  node [shape=box, style=\"rounded,filled\", fillcolor=\"#161b22\", color=\"#30363d\", fontcolor=\"#f0f6fc\", fontname=\"monospace\"];\n")
+  bb.write_str("  edge [color=\"#38bdf8\", fontcolor=\"#8b949e\", fontname=\"monospace\"];\n")
+  ni: Usize = 0
+  while ni < vg.nodes.len
+    nd = vg.nodes[ni]
+    col = kind_hex(nd.kind, nd.is_focus)
+    bb.write_str("  n#{ni} [label=\"#{dot_esc(nd.label)}\\n[#{dot_esc(nd.repo_name)}] #{nd.kind}\", color=\"#{col}\"];\n")
+    ni += 1
+  end
+  ei: Usize = 0
+  while ei < vg.edges.len
+    e = vg.edges[ei]
+    bb.write_str("  n#{e.from_idx} -> n#{e.to_idx} [label=\"#{e.kind}\", color=\"#{edge_hex(e.kind)}\"];\n")
+    ei += 1
+  end
+  bb.write_str("}\n")
+  bb.to_string()
+end
+
+def render_mermaid_string(vg: VisGraph) -> String
+  bb = io.ByteBuf.new()
+  bb.write_str("flowchart LR\n")
+  ni: Usize = 0
+  while ni < vg.nodes.len
+    nd = vg.nodes[ni]
+    lbl = mmd_esc(nd.label)
+    bb.write_str("  n#{ni}[\"#{lbl}<br/>#{nd.repo_name}:#{nd.kind}\"]\n")
+    ni += 1
+  end
+  ei: Usize = 0
+  while ei < vg.edges.len
+    e = vg.edges[ei]
+    bb.write_str("  n#{e.from_idx} -->|#{e.kind}| n#{e.to_idx}\n")
+    ei += 1
+  end
+  bb.to_string()
+end
+
+def generate_and_write_graph(
+  gdb: sqlite.SqliteDb,
+  target: String,
+  hops: I32,
+  repo_filter: String,
+  limit: I64,
+  format: String,
+  out_opt: String
+) -> Result[GraphRenderResult, String]
+  fmt = str.to_lower(str.trim(format))
+  if fmt.len == 0
+    fmt = "png"
+  end
+  if fmt != "png" and fmt != "svg" and fmt != "html" and fmt != "dot" and fmt != "mermaid"
+    return Result[GraphRenderResult, String].err("unsupported --format '#{format}' (expected png, svg, html, dot, or mermaid)")
+  end
+  ext = fmt
+  if fmt == "mermaid"
+    ext = "mmd"
+  end
+
+  vg = VisGraph.new("", "", "")
+  if str.trim(target).len > 0
+    vg = build_symbol_vis_graph(gdb, target, hops, repo_filter, limit)?
+  else
+    vg = build_repo_overview_graph(gdb, repo_filter, limit)?
+  end
+  layout_vis_graph(vg)
+
+  out_dir = util.default_pictures_sightline_dir()
+  if !fs.mkdir_all(out_dir)
+    return Result[GraphRenderResult, String].err("cannot create output directory '#{out_dir}'")
+  end
+  out_path = util.resolve_graph_output_path(out_opt, vg.slug, ext)
+
+  ok = true
+  if fmt == "png"
+    bytes = render_png_bytes(vg)
+    ok = fs.write_bytes(out_path, bytes.as_slice)
+  elsif fmt == "svg"
+    ok = fs.write_file(out_path, render_svg_string(vg))
+  elsif fmt == "html"
+    ok = fs.write_file(out_path, render_html_string(vg))
+  elsif fmt == "dot"
+    ok = fs.write_file(out_path, render_dot_string(vg))
+  else
+    ok = fs.write_file(out_path, render_mermaid_string(vg))
+  end
+
+  if !ok
+    return Result[GraphRenderResult, String].err("failed writing graph to '#{out_path}'")
+  end
+  Result[GraphRenderResult, String].ok(GraphRenderResult.new(
+    out_path, fmt, vg.nodes.len.to_i64, vg.edges.len.to_i64, vg.width, vg.height
+  ))
+end
+
+def render_graph_result_json(r: GraphRenderResult) -> String
+  fs_arr = Array[json.JsonField].new()
+  fs_arr.push(json.JsonField.new("path", json.j_str(r.out_path)))
+  fs_arr.push(json.JsonField.new("format", json.j_str(r.format)))
+  fs_arr.push(json.JsonField.new("nodes", json.j_int(r.node_count)))
+  fs_arr.push(json.JsonField.new("edges", json.j_int(r.edge_count)))
+  fs_arr.push(json.JsonField.new("width", json.j_int(r.width.to_i64)))
+  fs_arr.push(json.JsonField.new("height", json.j_int(r.height.to_i64)))
+  json.stringify(json.j_obj(fs_arr)) + "\n"
+end

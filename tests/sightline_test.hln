@@ -1,0 +1,549 @@
+# Unit and integration tests for sightline census, multi-language extraction,
+# incremental SQLite WAL/FTS5 sync, cross-repo resolution, blast-radius BFS,
+# CLI JSON outputs, and stdio MCP JSON-RPC 2.0 roundtrips.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/json" as json
+import "std/path" as path
+import "std/process" as proc
+import "std/result" as result
+import "std/str" as str
+import "std/test" as t
+import "std/time" as time
+import "census"
+import "cli"
+import "db"
+import "extract_c"
+import "extract_h"
+import "extract_zig"
+import "graph_render"
+import "indexer"
+import "mcp"
+import "query"
+import "types"
+
+def mk_tmp_dir(tag: String) -> String
+  d = "/tmp/sightline-test-#{tag}-#{proc.pid()}-#{time.monotonic_ns() % 1000000}"
+  _ = fs.mkdir_all(d)
+  d
+end
+
+def has_node_named(pf: ParsedFile, name: String, kind: String) -> Bool
+  i: Usize = 0
+  while i < pf.nodes.len
+    if pf.nodes[i].name == name and pf.nodes[i].kind == kind
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def find_node_named(pf: ParsedFile, name: String) -> SymNode?
+  i: Usize = 0
+  while i < pf.nodes.len
+    if pf.nodes[i].name == name
+      return pf.nodes[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+def has_edge(pf: ParsedFile, kind: String, dst_name: String) -> Bool
+  i: Usize = 0
+  while i < pf.edges.len
+    if pf.edges[i].kind == kind and pf.edges[i].dst_name == dst_name
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def test_census_filtering_and_config_roundtrip() -> Void
+  root = mk_tmp_dir("census")
+  defer fs.remove_all(root)
+
+  repo = path.join(root, "sample_repo")
+  _ = fs.mkdir_all(path.join(repo, "src"))
+  _ = fs.mkdir_all(path.join(repo, "tests"))
+  _ = fs.mkdir_all(path.join(repo, "build"))
+  _ = fs.mkdir_all(path.join(repo, "dist"))
+  _ = fs.mkdir_all(path.join(repo, ".git"))
+  _ = fs.mkdir_all(path.join(repo, "zig-cache"))
+  _ = fs.mkdir_all(path.join(repo, "zig-out"))
+  _ = fs.mkdir_all(path.join(repo, "node_modules/pkg"))
+  _ = fs.mkdir_all(path.join(repo, "bootstrap"))
+  _ = fs.mkdir_all(path.join(repo, "assets"))
+
+  _ = fs.write_file(path.join(repo, "src/main.hln"), "def main() -> I32\n  0\nend\n")
+  _ = fs.write_file(path.join(repo, "src/core.c"), "int core_init(void) { return 0; }\n")
+  _ = fs.write_file(path.join(repo, "src/helper.zig"), "pub fn help() void {}\n")
+  _ = fs.write_file(path.join(repo, "tests/unit_test.hln"), "def test_one() -> Void\nend\n")
+  _ = fs.write_file(path.join(repo, "src/inline_test.hln"), "def test_two() -> Void\nend\n")
+  _ = fs.write_file(path.join(repo, "build/gen.c"), "int ignored_build(void) { return 1; }\n")
+  _ = fs.write_file(path.join(repo, "dist/out.c"), "int ignored_dist(void) { return 1; }\n")
+  _ = fs.write_file(path.join(repo, ".git/hook.c"), "int ignored_git(void) { return 1; }\n")
+  _ = fs.write_file(path.join(repo, "zig-cache/tmp.zig"), "pub fn ignored_zc() void {}\n")
+  _ = fs.write_file(path.join(repo, "zig-out/out.zig"), "pub fn ignored_zo() void {}\n")
+  _ = fs.write_file(path.join(repo, "node_modules/pkg/a.c"), "int ignored_nm(void) { return 1; }\n")
+  _ = fs.write_file(path.join(repo, "bootstrap/hlc_seed.c"), "int ignored_seed(void) { return 1; }\n")
+  _ = fs.write_file(path.join(repo, "assets/logo.png"), "PNGDATA")
+
+  ignores = Array[String].new()
+  spec = RepoSpec.new("sample_repo", repo, false)
+
+  r1 = census.scan_repo_census(spec, root, false, 1048576, ignores)
+  t.assert(result.is_ok(r1), "census without tests succeeds")
+  match r1
+  when .ok(sum)
+    t.assert_eq_i64(sum.files.len.to_i64, 3, "only 3 non-test source files included")
+    t.assert_eq_i64(sum.h_count, 1, "h_count == 1")
+    t.assert_eq_i64(sum.c_count, 1, "c_count == 1")
+    t.assert_eq_i64(sum.zig_count, 1, "zig_count == 1")
+    t.assert(sum.skipped_dirs >= 6, "build/dist/.git/zig/node_modules/tests skipped")
+  when .err(e)
+    t.fail("census err: #{e}")
+  end
+
+  r2 = census.scan_repo_census(spec, root, true, 1048576, ignores)
+  t.assert(result.is_ok(r2), "census with --include-tests succeeds")
+  match r2
+  when .ok(sum2)
+    t.assert_eq_i64(sum2.files.len.to_i64, 5, "5 source files included with tests")
+  when .err(e)
+    t.fail("census include-tests err: #{e}")
+  end
+
+  # Config serialization uses clean relative paths
+  cfg = SightlineConfig.new()
+  cfg.db_path = path.join(root, ".sightline/graph.db")
+  cfg.repos.push(spec)
+  cfg_file = path.join(root, "sightline.json")
+  t.assert(result.is_ok(census.write_config_file(cfg_file, cfg)), "write_config_file ok")
+  raw_cfg = fs.read_file(cfg_file) ?? ""
+  t.assert(str.contains(raw_cfg, "\"sample_repo\""), "config stores repo name")
+  t.assert(!str.contains(raw_cfg, "/tmp/"), "config stores relative paths without /tmp prefix")
+
+  loaded = census.load_config_file(cfg_file)
+  t.assert(result.is_ok(loaded), "load_config_file ok")
+  match loaded
+  when .ok(lc)
+    t.assert_eq_i64(lc.repos.len.to_i64, 1, "loaded 1 repo")
+    t.assert_eq_str(lc.repos[0].name, "sample_repo", "loaded repo name")
+  when .err(e)
+    t.fail("load_config_file err: #{e}")
+  end
+end
+
+def test_extract_h_accuracy_and_comment_string_stripping() -> Void
+  src = "" + \
+    "import \"std/fs\" as fs\n" + \
+    "import \"hl_sqlite\" as sqlite\n\n" + \
+    "interface Store\n" + \
+    "  def get(k: String) -> String\n" + \
+    "end\n\n" + \
+    "@[nogc]\n" + \
+    "@[export(\"sl_hash\")]\n" + \
+    "priv def hash_key(s: String) -> U64\n" + \
+    "  # comment_fake_call(123)\n" + \
+    "  txt = \"string_fake_call(456) and \#{real_interp_helper(s)}\"\n" + \
+    "  ch = '('\n" + \
+    "  sqlite.open_memory()\n" + \
+    "  0\n" + \
+    "end\n\n" + \
+    "class MemStore < Store\n" + \
+    "  mut def put(k: String) -> Void\n" + \
+    "    _ = hash_key(k)\n" + \
+    "  end\n" + \
+    "end\n"
+
+  pf = extract_h.extract_h_file("r", "src/store.hln", src)
+  t.assert(has_node_named(pf, "Store", "interface"), "interface extracted")
+  t.assert(has_node_named(pf, "MemStore", "class"), "class extracted")
+  t.assert(has_node_named(pf, "hash_key", "fn"), "fn extracted")
+  t.assert(has_node_named(pf, "put", "method"), "method extracted")
+
+  hk = find_node_named(pf, "hash_key")
+  t.assert(hk != nil, "hash_key found")
+  if hk != nil
+    t.assert(hk.is_nogc, "@[nogc] detected")
+    t.assert(hk.is_export, "@[export] detected")
+    t.assert(!hk.is_public, "priv detected")
+    t.assert_eq_i64(hk.line_start.to_i64, 10, "hash_key line_start")
+    t.assert_eq_i64(hk.line_end.to_i64, 16, "hash_key line_end")
+  end
+
+  t.assert(has_edge(pf, "imports", "hl_sqlite"), "import edge hl_sqlite")
+  t.assert(has_edge(pf, "implements", "Store"), "implements edge Store")
+  t.assert(has_edge(pf, "calls", "open_memory"), "real call open_memory extracted")
+  t.assert(has_edge(pf, "calls", "real_interp_helper"), "interpolation call extracted")
+  t.assert(has_edge(pf, "calls", "hash_key"), "hash_key call extracted")
+  t.assert(!has_edge(pf, "calls", "comment_fake_call"), "no call edge from comment")
+  t.assert(!has_edge(pf, "calls", "string_fake_call"), "no call edge from string literal")
+end
+
+def test_extract_c_and_zig() -> Void
+  c_src = "" + \
+    "#include \"core/api.h\"\n" + \
+    "#include <stdint.h>\n" + \
+    "class Engine : public BaseEngine {\n" + \
+    "public:\n" + \
+    "  void tick(int dt) {\n" + \
+    "    // fake_c_comment_call(1);\n" + \
+    "    const char *s = \"fake_c_str_call(2)\";\n" + \
+    "    const char *r = R\"RAW(fake_raw_call(3))RAW\";\n" + \
+    "    real_step(dt);\n" + \
+    "  }\n" + \
+    "};\n" + \
+    "static int helper_fn(void) { return 42; }\n"
+
+  cpf = extract_c.extract_c_file("r", "src/engine.cpp", "cpp", c_src)
+  t.assert(has_node_named(cpf, "Engine", "class"), "C++ class extracted")
+  t.assert(has_node_named(cpf, "tick", "method"), "C++ inline method extracted")
+  t.assert(has_node_named(cpf, "helper_fn", "fn"), "C static fn extracted")
+  t.assert(has_edge(cpf, "imports", "core/api.h"), "C #include edge")
+  t.assert(has_edge(cpf, "extends", "BaseEngine"), "C++ extends edge")
+  t.assert(has_edge(cpf, "calls", "real_step"), "C++ call real_step")
+  t.assert(!has_edge(cpf, "calls", "fake_c_comment_call"), "no C comment false call")
+  t.assert(!has_edge(cpf, "calls", "fake_c_str_call"), "no C string false call")
+  t.assert(!has_edge(cpf, "calls", "fake_raw_call"), "no C++ raw string false call")
+
+  z_src = "" + \
+    "const api = @import(\"api.zig\");\n" + \
+    "pub const Vec2 = struct {\n" + \
+    "  x: f32,\n" + \
+    "  pub fn norm(self: Vec2) f32 {\n" + \
+    "    // fake_zig_comment()\n" + \
+    "    const txt = \\\\ fake_zig_multiline()\n" + \
+    "    ;\n" + \
+    "    return api.sqrt_approx(self.x);\n" + \
+    "  }\n" + \
+    "};\n"
+
+  zpf = extract_zig.extract_zig_file("r", "src/vec.zig", z_src)
+  t.assert(has_node_named(zpf, "Vec2", "struct"), "Zig struct extracted")
+  t.assert(has_node_named(zpf, "norm", "method"), "Zig method extracted")
+  t.assert(has_edge(zpf, "imports", "api.zig"), "Zig @import edge")
+  t.assert(has_edge(zpf, "calls", "sqrt_approx"), "Zig call sqrt_approx")
+  t.assert(!has_edge(zpf, "calls", "fake_zig_comment"), "no Zig comment false call")
+  t.assert(!has_edge(zpf, "calls", "fake_zig_multiline"), "no Zig multiline string false call")
+end
+
+def test_incremental_sync_and_cross_repo_blast_radius() -> Void
+  root = mk_tmp_dir("sync")
+  defer fs.remove_all(root)
+
+  repo_a = path.join(root, "core_lib")
+  repo_b = path.join(root, "app_bin")
+  _ = fs.mkdir_all(path.join(repo_a, "src"))
+  _ = fs.mkdir_all(path.join(repo_b, "src"))
+
+  _ = fs.write_file(
+    path.join(repo_a, "src/lib.hln"),
+    "@[nogc]\ndef core_compute(x: I64) -> I64\n  x + 1\nend\n"
+  )
+  _ = fs.write_file(
+    path.join(repo_a, "src/extra.hln"),
+    "def temp_fn() -> I64\n  core_compute(5)\nend\n"
+  )
+  _ = fs.write_file(
+    path.join(repo_b, "src/main.hln"),
+    "import \"core_lib\" as cl\ndef mid_layer(v: I64) -> I64\n  cl.core_compute(v)\nend\ndef top_entry() -> I64\n  mid_layer(10)\nend\n"
+  )
+
+  cfg = SightlineConfig.new()
+  cfg.db_path = path.join(root, "graph.db")
+  cfg.repos.push(RepoSpec.new("core_lib", repo_a, false))
+  cfg.repos.push(RepoSpec.new("app_bin", repo_b, false))
+
+  s1 = indexer.sync_config(cfg, root, false, false)
+  t.assert(result.is_ok(s1), "initial sync ok")
+  match s1
+  when .ok(st1)
+    t.assert_eq_i64(st1.repos_synced, 2, "2 repos synced")
+    t.assert_eq_i64(st1.files_indexed, 3, "3 files indexed")
+    t.assert(st1.edges_resolved >= 3, "cross-file and cross-repo edges resolved")
+  when .err(e)
+    t.fail("sync1 err: #{e}")
+  end
+
+  # Second sync with no changes skips everything via mtime+sha256
+  s2 = indexer.sync_config(cfg, root, false, false)
+  match s2
+  when .ok(st2)
+    t.assert_eq_i64(st2.files_indexed, 0, "0 files re-indexed when unchanged")
+    t.assert_eq_i64(st2.files_unchanged, 3, "3 files skipped unchanged")
+  when .err(e)
+    t.fail("sync2 err: #{e}")
+  end
+
+  # Modify one file, add one file, delete one file
+  _ = fs.write_file(
+    path.join(repo_a, "src/lib.hln"),
+    "@[nogc]\ndef core_compute(x: I64) -> I64\n  x + 2\nend\ndef new_api() -> I64\n  0\nend\n"
+  )
+  _ = fs.remove(path.join(repo_a, "src/extra.hln"))
+  _ = fs.write_file(path.join(repo_b, "src/added.hln"), "def added_fn() -> I64\n  1\nend\n")
+
+  s3 = indexer.sync_config(cfg, root, false, false)
+  match s3
+  when .ok(st3)
+    t.assert_eq_i64(st3.files_indexed, 2, "2 modified/added files indexed")
+    t.assert_eq_i64(st3.files_removed, 1, "1 deleted file pruned")
+  when .err(e)
+    t.fail("sync3 err: #{e}")
+  end
+
+  gdb_r = db.open_graph_db(cfg.db_path, true)
+  t.assert(result.is_ok(gdb_r), "open_graph_db readonly ok")
+  match gdb_r
+  when .ok(gdb)
+    defer gdb.close()
+    # Deleted symbol must not appear in FTS5 search; new symbol must appear
+    gone = query.search_nodes(gdb, "temp_fn", "", "", 10, false)
+    match gone
+    when .ok(gh)
+      t.assert_eq_i64(gh.len.to_i64, 0, "deleted symbol pruned from FTS5")
+    when .err(e)
+      t.fail("search deleted err: #{e}")
+    end
+
+    found_new = query.search_nodes(gdb, "new_api", "", "", 10, false)
+    match found_new
+    when .ok(nh)
+      t.assert_eq_i64(nh.len.to_i64, 1, "new symbol indexed in FTS5")
+    when .err(e)
+      t.fail("search new err: #{e}")
+    end
+
+    # Explore + 2-hop cross-repo blast radius on core_compute
+    exp_r = query.explore_symbol(gdb, "core_compute", 2, "", true, 5)
+    match exp_r
+    when .ok(er)
+      t.assert(er.hits.len >= 1, "explore found core_compute")
+      t.assert(str.contains(er.hits[0].snippet, "x + 2"), "explore snippet shows updated body")
+      t.assert(er.callers.len >= 1, "direct cross-repo caller mid_layer present")
+      t.assert(er.blast.len >= 2, "2-hop blast radius includes mid_layer (hop 1) and top_entry (hop 2)")
+      saw_hop2 = false
+      bi: Usize = 0
+      while bi < er.blast.len
+        if er.blast[bi].hop == 2 and er.blast[bi].name == "top_entry"
+          saw_hop2 = true
+        end
+        bi += 1
+      end
+      t.assert(saw_hop2, "hop 2 reached top_entry across repos")
+    when .err(e)
+      t.fail("explore err: #{e}")
+    end
+
+    # Impact JSON + graph stats
+    imp_r = query.impact_target(gdb, "core_compute", 4, "", 50)
+    match imp_r
+    when .ok(ir)
+      imp_j = query.render_impact_json(ir)
+      t.assert(str.contains(imp_j, "\"app_bin\""), "impact JSON includes app_bin repo")
+      t.assert(str.contains(imp_j, "\"top_entry\""), "impact JSON includes transitive top_entry")
+    when .err(e)
+      t.fail("impact err: #{e}")
+    end
+
+    st_r = query.get_graph_stats(gdb, cfg.db_path, "")
+    match st_r
+    when .ok(gs)
+      t.assert(gs.cross_repo_edges >= 1, "cross_repo_edges >= 1")
+    when .err(e)
+      t.fail("stats err: #{e}")
+    end
+  when .err(e)
+    t.fail("open readonly err: #{e}")
+  end
+end
+
+def test_mcp_dispatch_and_stdio_roundtrip() -> Void
+  root = mk_tmp_dir("mcp")
+  defer fs.remove_all(root)
+
+  repo = path.join(root, "demo")
+  _ = fs.mkdir_all(path.join(repo, "src"))
+  _ = fs.write_file(
+    path.join(repo, "src/app.hln"),
+    "def leaf_fn() -> I64\n  7\nend\ndef caller_fn() -> I64\n  leaf_fn()\nend\n"
+  )
+  cfg = SightlineConfig.new()
+  db_p = path.join(root, "mcp.db")
+  cfg.db_path = db_p
+  cfg.repos.push(RepoSpec.new("demo", repo, false))
+  t.assert(result.is_ok(indexer.sync_config(cfg, root, false, false)), "mcp fixture sync ok")
+
+  # Unit test JSON-RPC dispatcher directly
+  r_init = mcp.dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", db_p)
+  t.assert(r_init != nil and str.contains(r_init, "\"sightline\""), "mcp initialize response")
+
+  r_notif = mcp.dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", db_p)
+  t.assert(r_notif == nil, "mcp notification returns nil")
+
+  r_list = mcp.dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}", db_p)
+  t.assert(r_list != nil, "mcp tools/list response")
+  if r_list != nil
+    t.assert(str.contains(r_list, "sightline_explore"), "tools/list has sightline_explore")
+    t.assert(str.contains(r_list, "sightline_search"), "tools/list has sightline_search")
+    t.assert(str.contains(r_list, "sightline_callers"), "tools/list has sightline_callers")
+    t.assert(str.contains(r_list, "sightline_impact"), "tools/list has sightline_impact")
+    t.assert(str.contains(r_list, "sightline_repos"), "tools/list has sightline_repos")
+  end
+
+  r_exp = mcp.dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sightline_explore\",\"arguments\":{\"query\":\"leaf_fn\",\"hops\":2}}}", db_p)
+  t.assert(r_exp != nil and str.contains(r_exp, "caller_fn"), "mcp sightline_explore returns caller_fn")
+
+  r_src = mcp.dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"sightline_search\",\"arguments\":{\"query\":\"caller\"}}}", db_p)
+  t.assert(r_src != nil and str.contains(r_src, "caller_fn"), "mcp sightline_search returns caller_fn")
+
+  r_cal = mcp.dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"sightline_callers\",\"arguments\":{\"symbol\":\"leaf_fn\"}}}", db_p)
+  t.assert(r_cal != nil and str.contains(r_cal, "caller_fn"), "mcp sightline_callers returns caller_fn")
+
+  r_imp = mcp.dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"sightline_impact\",\"arguments\":{\"target\":\"leaf_fn\"}}}", db_p)
+  t.assert(r_imp != nil and str.contains(r_imp, "caller_fn"), "mcp sightline_impact returns caller_fn")
+
+  r_rep = mcp.dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"sightline_repos\",\"arguments\":{}}}", db_p)
+  t.assert(r_rep != nil and str.contains(r_rep, "demo"), "mcp sightline_repos returns demo")
+
+  r_unk = mcp.dispatch_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}", db_p)
+  t.assert(r_unk != nil and str.contains(r_unk, "-32602"), "unknown tool returns -32602")
+
+  # End-to-end spawned sightline binary stdio MCP roundtrip if built binary exists
+  bin_p = path.join(path.dirname(path.dirname(db_p)), "")
+  _ = bin_p
+  if fs.is_executable("build/sightline")
+    sp_argv: Array[String] = ["mcp", "--db", db_p]
+    sp = proc.spawn_piped("build/sightline", sp_argv)
+    match sp
+    when .ok(ch)
+      _ = ch.stdin.write_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+      _ = ch.stdin.write_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"sightline_repos\",\"arguments\":{}}}\n")
+      ch.stdin.close()
+      buf = Heap.alloc_slice[U8](8192)
+      defer Heap.free_slice(buf)
+      acc = ""
+      while true
+        rr = ch.stdout.read(buf)
+        match rr
+        when .ok(n)
+          if n == 0
+            break
+          end
+          acc = acc + String.from_bytes(buf.ptr, n)
+        when .err(_)
+          break
+        end
+      end
+      ch.stdout.close()
+      ch.stderr.close()
+      rc = ch.wait()
+      t.assert(result.is_ok(rc), "spawned sightline mcp exited cleanly")
+      t.assert(str.contains(acc, "\"sightline\""), "stdio MCP returned initialize result")
+      t.assert(str.contains(acc, "demo"), "stdio MCP returned sightline_repos result")
+    when .err(e)
+      t.fail("spawn_piped build/sightline failed: #{e}")
+    end
+
+    cap_r = proc.capture("build/sightline", ["explore", "compute_sum", "--db", db_p, "--json", "--no-snippets"])
+    match cap_r
+    when .ok(cap)
+      t.assert(cap.status == 0, "sightline explore --json exit 0")
+      t.assert(str.contains(cap.stdout, "\"matches\""), "explore --json includes matches")
+      t.assert(str.contains(cap.stdout, "\"blast_radius\""), "explore --json includes blast_radius")
+    when .err(e)
+      t.fail("proc.capture build/sightline explore failed: #{e}")
+    end
+  end
+end
+
+priv def restore_xdg_pictures(old_val: String?) -> Void
+  if old_val != nil
+    _ = env.set("XDG_PICTURES_DIR", old_val)
+  else
+    _ = env.unset("XDG_PICTURES_DIR")
+  end
+end
+
+def test_visual_graph_routing_to_pictures() -> Void
+  root = mk_tmp_dir("visgraph")
+  defer fs.remove_all(root)
+
+  old_pics = env.get("XDG_PICTURES_DIR")
+  pics_tmp = path.join(root, "FakePictures")
+  _ = fs.mkdir_all(pics_tmp)
+  _ = env.set("XDG_PICTURES_DIR", pics_tmp)
+  defer restore_xdg_pictures(old_pics)
+
+  repo = path.join(root, "demo")
+  _ = fs.mkdir_all(path.join(repo, "src"))
+  _ = fs.write_file(
+    path.join(repo, "src/core.hln"),
+    "def leaf_op(x: I64) -> I64\n  x + 1\nend\ndef mid_op(y: I64) -> I64\n  leaf_op(y) * 2\nend\n"
+  )
+  _ = fs.write_file(
+    path.join(repo, "src/app.hln"),
+    "import \"core\"\ndef main() -> I32\n  _ = mid_op(3)\n  0\nend\n"
+  )
+
+  cfg = SightlineConfig.new()
+  cfg.db_path = path.join(root, "vis.db")
+  cfg.repos.push(RepoSpec.new("demo", repo, true))
+  t.assert(result.is_ok(indexer.sync_config(cfg, root, false, false)), "visgraph sync ok")
+
+  gdb_r = db.open_graph_db(cfg.db_path, true)
+  t.assert(result.is_ok(gdb_r), "visgraph open db ok")
+  gdb = match gdb_r
+  when .ok(d)
+    d
+  when .err(_)
+    return
+  end
+  defer gdb.close()
+
+  expected_dir = path.join(pics_tmp, "sightline")
+  png_r = graph_render.generate_and_write_graph(gdb, "leaf_op", 2, "", 24, "png", "")
+  t.assert(result.is_ok(png_r), "generate PNG ok")
+  match png_r
+  when .ok(gr)
+    t.assert(str.starts_with(gr.out_path, expected_dir + "/"), "PNG routed inside Pictures/sightline/")
+    t.assert(str.ends_with(gr.out_path, "leaf_op.png"), "PNG filename uses target slug")
+    t.assert(gr.node_count >= 2, "PNG includes graph nodes")
+    t.assert(gr.edge_count >= 1, "PNG includes graph edges")
+    rb_res = fs.read_bytes(gr.out_path)
+    match rb_res
+    when .ok(rb)
+      t.assert(rb.len > 100, "PNG bytes non-empty")
+      if rb.len >= 8
+        t.assert(rb[0] == 137 and rb[1] == 80 and rb[2] == 78 and rb[3] == 71, "PNG magic header valid")
+      end
+    when .err(e)
+      t.fail("failed reading generated PNG: #{e}")
+    end
+  when .err(_)
+  end
+
+  svg_r = graph_render.generate_and_write_graph(gdb, "", 2, "demo", 24, "svg", "/elsewhere/ignored_dir_test")
+  t.assert(result.is_ok(svg_r), "generate overview SVG ok")
+  match svg_r
+  when .ok(sr)
+    t.assert(str.starts_with(sr.out_path, expected_dir + "/"), "explicit --out still routes inside Pictures/sightline/")
+    sv = fs.read_file(sr.out_path) ?? ""
+    t.assert(str.contains(sv, "<svg") and str.contains(sv, "demo"), "SVG contains vector nodes")
+  when .err(_)
+  end
+
+  html_r = graph_render.generate_and_write_graph(gdb, "leaf_op", 2, "", 24, "html", "leaf_view")
+  t.assert(result.is_ok(html_r), "generate HTML ok")
+  match html_r
+  when .ok(hr)
+    hv = fs.read_file(hr.out_path) ?? ""
+    t.assert(str.contains(hv, "<!doctype html>") and str.contains(hv, "<svg"), "HTML wraps interactive SVG viewer")
+  when .err(_)
+  end
+end

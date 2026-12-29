@@ -1,0 +1,319 @@
+# Core data types for sightline graph indexing, querying, and MCP serving.
+
+def sightline_version() -> String
+  "0.1.0"
+end
+
+def default_db_rel_path() -> String
+  ".sightline/graph.db"
+end
+
+def default_config_name() -> String
+  "sightline.json"
+end
+
+def default_max_file_bytes() -> I64
+  2097152
+end
+
+class RepoSpec
+  name: String
+  root: String
+  include_tests: Bool
+
+  def initialize(@name: String, @root: String, @include_tests: Bool = false)
+  end
+end
+
+class SightlineConfig
+  db_path: String
+  include_tests: Bool
+  max_file_bytes: I64
+  ignores: Array[String]
+  repos: Array[RepoSpec]
+
+  def initialize()
+    @db_path = default_db_rel_path()
+    @include_tests = false
+    @max_file_bytes = default_max_file_bytes()
+    @ignores = Array[String].new()
+    @repos = Array[RepoSpec].new()
+  end
+end
+
+class CensusFile
+  rel_path: String
+  abs_path: String
+  lang: String
+  size_bytes: I64
+  is_test: Bool
+
+  def initialize(@rel_path: String, @abs_path: String, @lang: String, @size_bytes: I64, @is_test: Bool)
+  end
+end
+
+class CensusRepoSummary
+  name: String
+  root: String
+  rel_root: String
+  files: Array[CensusFile]
+  skipped_dirs: I64
+  skipped_files: I64
+  skipped_tests: I64
+  skipped_large: I64
+  h_count: I64
+  c_count: I64
+  cpp_count: I64
+  zig_count: I64
+
+  def initialize(@name: String, @root: String, @rel_root: String)
+    @files = Array[CensusFile].new()
+    @skipped_dirs = 0
+    @skipped_files = 0
+    @skipped_tests = 0
+    @skipped_large = 0
+    @h_count = 0
+    @c_count = 0
+    @cpp_count = 0
+    @zig_count = 0
+  end
+end
+
+class SymNode
+  qual_name: String
+  name: String
+  kind: String
+  lang: String
+  rel_path: String
+  line_start: I32
+  line_end: I32
+  signature: String
+  doc: String
+  is_public: Bool
+  is_nogc: Bool
+  is_export: Bool
+  parent_qual: String
+
+  def initialize(
+    @qual_name: String,
+    @name: String,
+    @kind: String,
+    @lang: String,
+    @rel_path: String,
+    @line_start: I32,
+    @line_end: I32,
+    @signature: String = "",
+    @doc: String = "",
+    @is_public: Bool = true,
+    @is_nogc: Bool = false,
+    @is_export: Bool = false,
+    @parent_qual: String = ""
+  )
+  end
+end
+
+class RawEdge
+  src_qual: String
+  dst_name: String
+  dst_hint: String
+  kind: String
+  line: I32
+
+  def initialize(@src_qual: String, @dst_name: String, @dst_hint: String, @kind: String, @line: I32)
+  end
+end
+
+class ImportDecl
+  alias: String
+  target_spec: String
+  line: I32
+
+  def initialize(@alias: String, @target_spec: String, @line: I32)
+  end
+end
+
+class ParsedFile
+  nodes: Array[SymNode]
+  edges: Array[RawEdge]
+  imports: Array[ImportDecl]
+
+  def initialize()
+    @nodes = Array[SymNode].new()
+    @edges = Array[RawEdge].new()
+    @imports = Array[ImportDecl].new()
+  end
+end
+
+class SyncStats
+  repos_synced: I64
+  files_indexed: I64
+  files_unchanged: I64
+  files_removed: I64
+  nodes_written: I64
+  edges_written: I64
+  edges_resolved: I64
+  hlc_enriched: I64
+  elapsed_ms: I64
+
+  def initialize()
+    @repos_synced = 0
+    @files_indexed = 0
+    @files_unchanged = 0
+    @files_removed = 0
+    @nodes_written = 0
+    @edges_written = 0
+    @edges_resolved = 0
+    @hlc_enriched = 0
+    @elapsed_ms = 0
+  end
+end
+
+class NodeHit
+  id: I64
+  repo_id: I64
+  repo_name: String
+  repo_root: String
+  file_id: I64
+  qual_name: String
+  name: String
+  kind: String
+  lang: String
+  rel_path: String
+  abs_path: String
+  line_start: I32
+  line_end: I32
+  signature: String
+  doc: String
+  is_public: Bool
+  is_nogc: Bool
+  is_export: Bool
+  parent_qual: String
+  score: F64
+  snippet: String
+
+  def initialize()
+    @id = 0
+    @repo_id = 0
+    @repo_name = ""
+    @repo_root = ""
+    @file_id = 0
+    @qual_name = ""
+    @name = ""
+    @kind = ""
+    @lang = ""
+    @rel_path = ""
+    @abs_path = ""
+    @line_start = 0
+    @line_end = 0
+    @signature = ""
+    @doc = ""
+    @is_public = true
+    @is_nogc = false
+    @is_export = false
+    @parent_qual = ""
+    @score = 0.0
+    @snippet = ""
+  end
+end
+
+class EdgeHit
+  edge_id: I64
+  node_id: I64
+  repo_name: String
+  rel_path: String
+  qual_name: String
+  name: String
+  kind: String
+  edge_kind: String
+  line: I32
+  resolved: Bool
+  dst_hint: String
+
+  def initialize()
+    @edge_id = 0
+    @node_id = 0
+    @repo_name = ""
+    @rel_path = ""
+    @qual_name = ""
+    @name = ""
+    @kind = ""
+    @edge_kind = ""
+    @line = 0
+    @resolved = false
+    @dst_hint = ""
+  end
+end
+
+class BlastHit
+  hop: I32
+  node_id: I64
+  repo_name: String
+  rel_path: String
+  qual_name: String
+  name: String
+  kind: String
+  edge_kind: String
+  line_start: I32
+  via_qual: String
+
+  def initialize()
+    @hop = 0
+    @node_id = 0
+    @repo_name = ""
+    @rel_path = ""
+    @qual_name = ""
+    @name = ""
+    @kind = ""
+    @edge_kind = ""
+    @line_start = 0
+    @via_qual = ""
+  end
+end
+
+class RepoInfo
+  id: I64
+  name: String
+  root: String
+  file_count: I64
+  node_count: I64
+  edge_count: I64
+  last_sync_ns: I64
+
+  def initialize()
+    @id = 0
+    @name = ""
+    @root = ""
+    @file_count = 0
+    @node_count = 0
+    @edge_count = 0
+    @last_sync_ns = 0
+  end
+end
+
+class GraphStats
+  repo_count: I64
+  file_count: I64
+  node_count: I64
+  edge_count: I64
+  resolved_edges: I64
+  cross_repo_edges: I64
+  h_files: I64
+  c_files: I64
+  cpp_files: I64
+  zig_files: I64
+  db_bytes: I64
+
+  def initialize()
+    @repo_count = 0
+    @file_count = 0
+    @node_count = 0
+    @edge_count = 0
+    @resolved_edges = 0
+    @cross_repo_edges = 0
+    @h_files = 0
+    @c_files = 0
+    @cpp_files = 0
+    @zig_files = 0
+    @db_bytes = 0
+  end
+end

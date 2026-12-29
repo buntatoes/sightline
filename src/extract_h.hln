@@ -1,0 +1,607 @@
+# Structural extractor for H (.hln) files.
+
+import "std/str" as str
+import "lexer"
+import "types"
+import "util"
+
+priv class HBlockFrame
+  kind: String        # "file", "struct", "class", "enum", "union", "interface", "fn", "method", "ctrl"
+  node_idx: I64       # index in ParsedFile.nodes, or -1
+  qual_name: String   # enclosing qual_name for methods/calls
+  type_name: String   # enclosing type name if struct/class/enum/union/interface
+
+  def initialize(@kind: String, @node_idx: I64, @qual_name: String, @type_name: String)
+  end
+end
+
+priv def is_h_call_skip_kw(w: String) -> Bool
+  w == "if" or w == "elsif" or w == "else" or w == "unless" or w == "while" or \
+  w == "for" or w == "match" or w == "when" or w == "return" or w == "and" or \
+  w == "or" or w == "not" or w == "def" or w == "end" or w == "sizeof" or \
+  w == "alignof" or w == "typeof" or w == "bitcast" or w == "import" or \
+  w == "break" or w == "next" or w == "yield" or w == "defer"
+end
+
+priv def is_h_builtin_type(w: String) -> Bool
+  w == "I8" or w == "I16" or w == "I32" or w == "I64" or w == "Isize" or \
+  w == "U8" or w == "U16" or w == "U32" or w == "U64" or w == "Usize" or \
+  w == "F32" or w == "F64" or w == "Bool" or w == "Void" or w == "String" or \
+  w == "Ptr" or w == "Slice" or w == "Array" or w == "StaticArray" or \
+  w == "Result" or w == "Target" or w == "Heap" or w == "Simd" or w == "Arena" or \
+  w == "Fn" or w == "Set" or w == "Map" or w == "StrMap" or w == "StrIntMap"
+end
+
+priv def is_h_block_opener_kw(w: String) -> Bool
+  w == "if" or w == "unless" or w == "while" or w == "for" or w == "match" or w == "do"
+end
+
+priv def skip_h_brackets(toks: Array[lexer.Tok], start_i: Usize) -> Usize
+  i = start_i
+  if i >= toks.len or toks[i].text != "["
+    return i
+  end
+  depth: I32 = 0
+  while i < toks.len
+    if toks[i].text == "["
+      depth += 1
+    elsif toks[i].text == "]"
+      depth -= 1
+      if depth == 0
+        return i + 1
+      end
+    end
+    i += 1
+  end
+  i
+end
+
+priv def skip_h_parens(toks: Array[lexer.Tok], start_i: Usize) -> Usize
+  i = start_i
+  if i >= toks.len or toks[i].text != "("
+    return i
+  end
+  depth: I32 = 0
+  while i < toks.len
+    if toks[i].text == "("
+      depth += 1
+    elsif toks[i].text == ")"
+      depth -= 1
+      if depth == 0
+        return i + 1
+      end
+    end
+    i += 1
+  end
+  i
+end
+
+priv def is_prev_dot(toks: Array[lexer.Tok], idx: Usize) -> Bool
+  if idx == 0
+    return false
+  end
+  prev = toks[idx - 1].text
+  prev == "." or prev == "&."
+end
+
+priv def is_stmt_start_tok(toks: Array[lexer.Tok], idx: Usize) -> Bool
+  if idx == 0
+    return true
+  end
+  prev = toks[idx - 1].kind
+  prev == lexer.tk_newline or toks[idx - 1].text == ";"
+end
+
+priv def is_decl_start_tok(toks: Array[lexer.Tok], idx: Usize) -> Bool
+  p = idx
+  while p > 0
+    pt = toks[p - 1]
+    if pt.kind == lexer.tk_newline or pt.text == ";"
+      return true
+    elsif pt.text == "priv"
+      p -= 1
+    elsif pt.text == "]"
+      q = p - 1
+      depth: I32 = 1
+      matched_attr = false
+      while q > 0
+        q -= 1
+        qt = toks[q].text
+        if qt == "]"
+          depth += 1
+        elsif qt == "["
+          depth -= 1
+          if depth == 0
+            break
+          end
+        elsif qt == "@["
+          depth -= 1
+          if depth == 0
+            matched_attr = true
+            break
+          end
+        end
+      end
+      if !matched_attr
+        return false
+      end
+      p = q
+    else
+      return false
+    end
+  end
+  true
+end
+
+priv def collect_h_sig(src: String, offs: Array[Usize], line_start: I32, end_tok_idx: Usize, toks: Array[lexer.Tok]) -> String
+  raw = str.trim(util.line_text_at(src, offs, line_start))
+  if end_tok_idx < toks.len and toks[end_tok_idx].line > line_start
+    # Multiline signature: build clean compact first line + "..."
+    if raw.len > 140
+      return raw.slice(0, 137).to_string + "..."
+    end
+    return raw + " ..."
+  end
+  if raw.len > 160
+    return raw.slice(0, 157).to_string + "..."
+  end
+  raw
+end
+
+priv def emit_h_type_refs(
+  toks: Array[lexer.Tok],
+  from_i: Usize,
+  to_i: Usize,
+  src_qual: String,
+  seen_refs: Array[String],
+  edges: Array[RawEdge]
+) -> Void
+  i = from_i
+  lim = to_i
+  if lim > toks.len
+    lim = toks.len
+  end
+  while i < lim
+    t = toks[i]
+    if t.kind == lexer.tk_ident and util.is_upper_ident(t.text) and !is_h_builtin_type(t.text)
+      hint = ""
+      if i >= 2 and toks[i - 1].text == "." and toks[i - 2].kind == lexer.tk_ident
+        hint = toks[i - 2].text
+      end
+      key = "#{src_qual}|#{hint}|#{t.text}"
+      already = false
+      si: Usize = 0
+      while si < seen_refs.len
+        if seen_refs[si] == key
+          already = true
+          break
+        end
+        si += 1
+      end
+      if !already
+        seen_refs.push(key)
+        edges.push(RawEdge.new(src_qual, t.text, hint, "references", t.line))
+      end
+    end
+    i += 1
+  end
+end
+
+def extract_h_file(repo_name: String, rel_path: String, src: String) -> ParsedFile
+  pf = ParsedFile.new()
+  offs = util.compute_line_offsets(src)
+  total_lines = offs.len.to_i32
+  file_qual = "#{repo_name}:#{rel_path}"
+  mod_name = util.strip_ext(rel_path)
+
+  # File node + module node
+  pf.nodes.push(SymNode.new(
+    file_qual, rel_path, "file", "h", rel_path,
+    1, total_lines, "", "", true, false, false, ""
+  ))
+
+  toks = lexer.tokenize_source(src, "h")
+  stack = Array[HBlockFrame].new()
+  stack.push(HBlockFrame.new("file", 0, file_qual, ""))
+
+  seen_refs = Array[String].new()
+  seen_calls = Array[String].new()
+
+  pending_priv = false
+  pending_nogc = false
+  pending_export = false
+  pending_export_name = ""
+
+  i: Usize = 0
+  while i < toks.len
+    t = toks[i]
+
+    if t.kind == lexer.tk_newline
+      i += 1
+      next
+    end
+
+    cur_top = stack[stack.len - 1]
+    in_type_body = (cur_top.kind == "struct" or cur_top.kind == "class" or cur_top.kind == "enum" or cur_top.kind == "union" or cur_top.kind == "interface")
+    in_interface = (cur_top.kind == "interface")
+    in_fn_body = (cur_top.kind == "fn" or cur_top.kind == "method" or cur_top.kind == "ctrl")
+
+    # Attributes @[...] at statement start
+    if t.text == "@[" and is_stmt_start_tok(toks, i)
+      attr_end = i + 1
+      bdepth: I32 = 1
+      while attr_end < toks.len and bdepth > 0
+        if toks[attr_end].text == "[" or toks[attr_end].text == "@["
+          bdepth += 1
+        elsif toks[attr_end].text == "]"
+          bdepth -= 1
+        end
+        attr_end += 1
+      end
+      j = i + 1
+      while j < attr_end
+        if toks[j].kind == lexer.tk_ident
+          if toks[j].text == "nogc"
+            pending_nogc = true
+          elsif toks[j].text == "export"
+            pending_export = true
+            if j + 2 < attr_end and toks[j + 1].text == "(" and toks[j + 2].kind == lexer.tk_str
+              pending_export_name = toks[j + 2].text
+            end
+          end
+        end
+        j += 1
+      end
+      i = attr_end
+      next
+    end
+
+    # Visibility modifier `priv`
+    if t.kind == lexer.tk_ident and t.text == "priv" and is_stmt_start_tok(toks, i)
+      pending_priv = true
+      i += 1
+      next
+    end
+
+    # `import "pkg" as alias` or `import pkg`
+    if t.kind == lexer.tk_ident and t.text == "import" and is_stmt_start_tok(toks, i) and i + 1 < toks.len
+      nt = toks[i + 1]
+      spec = ""
+      alias = ""
+      next_i = i + 2
+      if nt.kind == lexer.tk_str
+        spec = nt.text
+      elsif nt.kind == lexer.tk_ident
+        spec = nt.text
+      end
+      if spec.len > 0
+        if next_i + 1 < toks.len and toks[next_i].kind == lexer.tk_ident and toks[next_i].text == "as" and toks[next_i + 1].kind == lexer.tk_ident
+          alias = toks[next_i + 1].text
+          next_i += 2
+        else
+          alias = util.basename_str(spec)
+        end
+        pf.imports.push(ImportDecl.new(alias, spec, t.line))
+        pf.edges.push(RawEdge.new(file_qual, spec, alias, "imports", t.line))
+      end
+      pending_priv = false
+      pending_nogc = false
+      pending_export = false
+      pending_export_name = ""
+      i = next_i
+      next
+    end
+
+    # `extern "C" def ...` (no `end` block)
+    if t.kind == lexer.tk_ident and t.text == "extern" and is_stmt_start_tok(toks, i)
+      k = i + 1
+      while k < toks.len and toks[k].kind != lexer.tk_newline
+        if toks[k].kind == lexer.tk_ident and toks[k].text == "def" and k + 1 < toks.len and toks[k + 1].kind == lexer.tk_ident
+          fn_name = toks[k + 1].text
+          fn_qual = "#{file_qual}::#{fn_name}"
+          c_sym = ""
+          m = k + 2
+          while m < toks.len and toks[m].kind != lexer.tk_newline
+            if toks[m].text == "=" and m + 1 < toks.len and toks[m + 1].kind == lexer.tk_str
+              c_sym = toks[m + 1].text
+            end
+            m += 1
+          end
+          sig = collect_h_sig(src, offs, t.line, m, toks)
+          doc = "extern C"
+          if c_sym.len > 0
+            doc = "extern C (#{c_sym})"
+          end
+          pf.nodes.push(SymNode.new(
+            fn_qual, fn_name, "fn", "h", rel_path,
+            t.line, t.line, sig, doc, !pending_priv, pending_nogc, false, file_qual
+          ))
+          pf.edges.push(RawEdge.new(file_qual, fn_qual, "", "contains", t.line))
+          emit_h_type_refs(toks, k + 2, m, fn_qual, seen_refs, pf.edges)
+          i = m
+          break
+        end
+        k += 1
+      end
+      if k >= toks.len or toks[k].kind == lexer.tk_newline
+        i = k
+      end
+      pending_priv = false
+      pending_nogc = false
+      pending_export = false
+      pending_export_name = ""
+      next
+    end
+
+    # Type declarations: struct / class / enum / union / interface
+    if t.kind == lexer.tk_ident and is_decl_start_tok(toks, i) and \
+       (t.text == "struct" or t.text == "class" or t.text == "enum" or t.text == "union" or t.text == "interface") and \
+       i + 1 < toks.len and toks[i + 1].kind == lexer.tk_ident
+      t_kind = t.text
+      t_name = toks[i + 1].text
+      t_qual = "#{file_qual}::#{t_name}"
+      k = i + 2
+      if k < toks.len and toks[k].text == "["
+        k = skip_h_brackets(toks, k)
+      end
+      line_end_tok = k
+      while line_end_tok < toks.len and toks[line_end_tok].kind != lexer.tk_newline
+        line_end_tok += 1
+      end
+      sig = collect_h_sig(src, offs, t.line, line_end_tok, toks)
+      n_idx = pf.nodes.len.to_i64
+      pf.nodes.push(SymNode.new(
+        t_qual, t_name, t_kind, "h", rel_path,
+        t.line, t.line, sig, "", !pending_priv, pending_nogc, pending_export, file_qual
+      ))
+      pf.edges.push(RawEdge.new(file_qual, t_qual, "", "contains", t.line))
+      # Conformance / inheritance (`< BaseType`)
+      ci = k
+      while ci + 1 < line_end_tok
+        if toks[ci].text == "<" and toks[ci + 1].kind == lexer.tk_ident
+          base_name = toks[ci + 1].text
+          pf.edges.push(RawEdge.new(t_qual, base_name, "", "implements", t.line))
+        end
+        ci += 1
+      end
+      stack.push(HBlockFrame.new(t_kind, n_idx, t_qual, t_name))
+      pending_priv = false
+      pending_nogc = false
+      pending_export = false
+      pending_export_name = ""
+      i = line_end_tok
+      next
+    end
+
+    # Type alias: `type Foo = Bar`
+    if t.kind == lexer.tk_ident and t.text == "type" and is_decl_start_tok(toks, i) and i + 1 < toks.len and toks[i + 1].kind == lexer.tk_ident
+      t_name = toks[i + 1].text
+      t_qual = "#{file_qual}::#{t_name}"
+      le = i + 2
+      while le < toks.len and toks[le].kind != lexer.tk_newline
+        le += 1
+      end
+      sig = collect_h_sig(src, offs, t.line, le, toks)
+      pf.nodes.push(SymNode.new(
+        t_qual, t_name, "type", "h", rel_path,
+        t.line, t.line, sig, "", !pending_priv, pending_nogc, false, file_qual
+      ))
+      pf.edges.push(RawEdge.new(file_qual, t_qual, "", "contains", t.line))
+      emit_h_type_refs(toks, i + 2, le, t_qual, seen_refs, pf.edges)
+      pending_priv = false
+      pending_nogc = false
+      pending_export = false
+      pending_export_name = ""
+      i = le
+      next
+    end
+
+    # `mut def` or `def`
+    is_mut_def = (t.kind == lexer.tk_ident and t.text == "mut" and is_decl_start_tok(toks, i) and i + 1 < toks.len and toks[i + 1].kind == lexer.tk_ident and toks[i + 1].text == "def")
+    is_plain_def = (t.kind == lexer.tk_ident and t.text == "def" and is_decl_start_tok(toks, i))
+    if (is_mut_def or is_plain_def) and !in_fn_body
+      def_i = i
+      if is_mut_def
+        def_i = i + 1
+      end
+      if def_i + 1 < toks.len and toks[def_i + 1].kind == lexer.tk_ident
+        fn_name = toks[def_i + 1].text
+        p = def_i + 2
+        if p < toks.len and toks[p].text == "["
+          p = skip_h_brackets(toks, p)
+        end
+        if p < toks.len and toks[p].text == "("
+          p = skip_h_parens(toks, p)
+        end
+        # Optional `-> RetType`
+        while p < toks.len and toks[p].kind != lexer.tk_newline
+          p += 1
+        end
+        sig = collect_h_sig(src, offs, t.line, p, toks)
+        fn_kind = "fn"
+        parent_q = file_qual
+        fn_qual = "#{file_qual}::#{fn_name}"
+        if in_type_body
+          fn_kind = "method"
+          parent_q = cur_top.qual_name
+          fn_qual = "#{file_qual}::#{cur_top.type_name}.#{fn_name}"
+        end
+        doc_str = ""
+        if pending_export_name.len > 0
+          doc_str = "export=#{pending_export_name}"
+        end
+        n_idx = pf.nodes.len.to_i64
+        pf.nodes.push(SymNode.new(
+          fn_qual, fn_name, fn_kind, "h", rel_path,
+          t.line, t.line, sig, doc_str, !pending_priv, pending_nogc, pending_export, parent_q
+        ))
+        pf.edges.push(RawEdge.new(parent_q, fn_qual, "", "contains", t.line))
+        emit_h_type_refs(toks, def_i + 2, p, fn_qual, seen_refs, pf.edges)
+
+        if !in_interface
+          stack.push(HBlockFrame.new(fn_kind, n_idx, fn_qual, cur_top.type_name))
+        end
+        pending_priv = false
+        pending_nogc = false
+        pending_export = false
+        pending_export_name = ""
+        i = p
+        next
+      end
+    end
+
+    # Top-level const / global (`const foo = ...` or `g_bar: Type = ...`)
+    if stack.len == 1 and is_stmt_start_tok(toks, i)
+      if t.kind == lexer.tk_ident and t.text == "const" and i + 1 < toks.len and toks[i + 1].kind == lexer.tk_ident
+        cname = toks[i + 1].text
+        cqual = "#{file_qual}::#{cname}"
+        le = i + 2
+        while le < toks.len and toks[le].kind != lexer.tk_newline
+          le += 1
+        end
+        sig = collect_h_sig(src, offs, t.line, le, toks)
+        pf.nodes.push(SymNode.new(
+          cqual, cname, "const", "h", rel_path,
+          t.line, t.line, sig, "", !pending_priv, pending_nogc, false, file_qual
+        ))
+        pf.edges.push(RawEdge.new(file_qual, cqual, "", "contains", t.line))
+        emit_h_type_refs(toks, i + 2, le, cqual, seen_refs, pf.edges)
+        pending_priv = false
+        pending_nogc = false
+        pending_export = false
+        pending_export_name = ""
+        i = le
+        next
+      elsif t.kind == lexer.tk_ident and i + 2 < toks.len and toks[i + 1].text == ":" and !is_h_block_opener_kw(t.text) and !is_h_call_skip_kw(t.text)
+        gname = t.text
+        gqual = "#{file_qual}::#{gname}"
+        le = i + 2
+        while le < toks.len and toks[le].kind != lexer.tk_newline
+          le += 1
+        end
+        sig = collect_h_sig(src, offs, t.line, le, toks)
+        pf.nodes.push(SymNode.new(
+          gqual, gname, "global", "h", rel_path,
+          t.line, t.line, sig, "", !pending_priv, pending_nogc, pending_export, file_qual
+        ))
+        pf.edges.push(RawEdge.new(file_qual, gqual, "", "contains", t.line))
+        emit_h_type_refs(toks, i + 2, le, gqual, seen_refs, pf.edges)
+        pending_priv = false
+        pending_nogc = false
+        pending_export = false
+        pending_export_name = ""
+        i = le
+        next
+      end
+    end
+
+    # Field type references inside struct/class
+    if in_type_body and is_stmt_start_tok(toks, i) and t.kind == lexer.tk_ident and i + 2 < toks.len and toks[i + 1].text == ":"
+      le = i + 2
+      while le < toks.len and toks[le].kind != lexer.tk_newline
+        le += 1
+      end
+      emit_h_type_refs(toks, i + 2, le, cur_top.qual_name, seen_refs, pf.edges)
+    end
+
+    # Control blocks (`if`, `unless`, `while`, `for`, `match`, `do`) inside function/method bodies
+    if in_fn_body and t.kind == lexer.tk_ident and !is_prev_dot(toks, i) and is_h_block_opener_kw(t.text)
+      # `if`/`unless`/`while`/`for`/`match` must start a statement or follow `=` / `return` / etc.;
+      # `do` is block opener if followed by `|` or newline
+      open_block = true
+      if t.text == "do"
+        if i + 1 < toks.len and toks[i + 1].kind != lexer.tk_newline and toks[i + 1].text != "|"
+          open_block = false
+        end
+      end
+      if open_block
+        stack.push(HBlockFrame.new("ctrl", -1, cur_top.qual_name, cur_top.type_name))
+        i += 1
+        next
+      end
+    end
+
+    # `end` closes current non-file block
+    if t.kind == lexer.tk_ident and t.text == "end" and !is_prev_dot(toks, i)
+      if stack.len > 1
+        popped = stack[stack.len - 1]
+        _ = stack.pop()
+        if popped.node_idx >= 0 and popped.node_idx.to_usize < pf.nodes.len
+          pf.nodes[popped.node_idx.to_usize].line_end = t.line
+        end
+      end
+      pending_priv = false
+      pending_nogc = false
+      pending_export = false
+      pending_export_name = ""
+      i += 1
+      next
+    end
+
+    # Call sites and type references inside function/method bodies
+    if in_fn_body
+      caller_qual = cur_top.qual_name
+      if t.kind == lexer.tk_ident and !is_h_call_skip_kw(t.text)
+        # Check `ident(...)` or `ident[...](...)`
+        call_p = i + 1
+        if call_p < toks.len and toks[call_p].text == "["
+          cand_p = skip_h_brackets(toks, call_p)
+          if cand_p < toks.len and toks[cand_p].text == "("
+            call_p = cand_p
+          end
+        end
+        if call_p < toks.len and toks[call_p].text == "("
+          hint = ""
+          if i >= 2 and (toks[i - 1].text == "." or toks[i - 1].text == "&.") and toks[i - 2].kind == lexer.tk_ident
+            hint = toks[i - 2].text
+          end
+          ckey = "#{caller_qual}|#{hint}|#{t.text}"
+          seen_c = false
+          si: Usize = 0
+          while si < seen_calls.len
+            if seen_calls[si] == ckey
+              seen_c = true
+              break
+            end
+            si += 1
+          end
+          if !seen_c
+            seen_calls.push(ckey)
+            pf.edges.push(RawEdge.new(caller_qual, t.text, hint, "calls", t.line))
+          end
+        elsif util.is_upper_ident(t.text) and !is_h_builtin_type(t.text)
+          hint = ""
+          if i >= 2 and toks[i - 1].text == "." and toks[i - 2].kind == lexer.tk_ident
+            hint = toks[i - 2].text
+          end
+          rkey = "#{caller_qual}|#{hint}|#{t.text}"
+          seen_r = false
+          ri: Usize = 0
+          while ri < seen_refs.len
+            if seen_refs[ri] == rkey
+              seen_r = true
+              break
+            end
+            ri += 1
+          end
+          if !seen_r
+            seen_refs.push(rkey)
+            pf.edges.push(RawEdge.new(caller_qual, t.text, hint, "references", t.line))
+          end
+        end
+      end
+    end
+
+    # Reset unconsumed attributes on non-modifier tokens at statement start
+    if is_stmt_start_tok(toks, i)
+      pending_priv = false
+      pending_nogc = false
+      pending_export = false
+      pending_export_name = ""
+    end
+
+    i += 1
+  end
+
+  pf
+end
